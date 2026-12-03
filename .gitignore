@@ -11,3 +11,4 @@ __pycache__/
 # Personal puzzle inputs (Advent of Code asks that these not be published).
 # The dayNN/test*.in example grids are public and stay tracked.
 /day*/day??.in
+*.input
