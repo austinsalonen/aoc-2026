@@ -75,12 +75,47 @@ below are only meaningful on the hardware above.
 
 ## Timings on this machine
 
-Both parts, best repeated solve, microseconds. `load` (reading the file) is excluded.
+Unedited output of both harnesses. `load` (reading the file) is excluded from
+the solve time.
 
-| day | assembly | Python 3.14 |
-|----:|---------:|------------:|
-| 1 | 0.8 | 159 |
-| 2 | 0.1 | 133 |
-| 3 | 71 | 4,117,896 |
+`make run` (assembly, `./harness`):
+
+```
+pinned to cpu 1
+day 01  part 1: 129518750        ok
+day 01  part 2: 284756420        ok
+day 01  solve (both parts): cold      1.2 us   best of 201:      0.6 us
+day 01  load (file + alloc, not counted): 7.5 us
+day 02  part 1: 3384             ok
+day 02  part 2: 5587             ok
+day 02  solve (both parts): cold      0.1 us   best of 201:      0.0 us
+day 02  load (file + alloc, not counted): 4.2 us
+day 03  part 1: 318              ok
+day 03  part 2: 1284             ok
+day 03  solve (both parts): cold     77.1 us   best of 201:     46.5 us
+day 03  load (file + alloc, not counted): 206.3 us
+
+3 day(s): cold total 78.3 us, best total 47.1 us -> sub-millisecond: YES
+```
+
+`make run-py` (Python 3.14, `./harness.py`):
+
+```
+pinned to cpu 1
+day 01  part 1: 129518750        ok
+day 01  part 2: 284756420        ok
+day 01  solve (both parts): cold      414.5 us   best of 6:      167.2 us
+day 01  load (file I/O, not counted): 12.5 us
+day 02  part 1: 3384             ok
+day 02  part 2: 5587             ok
+day 02  solve (both parts): cold      154.9 us   best of 6:      135.2 us
+day 02  load (file I/O, not counted): 12.2 us
+day 03  part 1: 318              ok
+day 03  part 2: 1284             ok
+day 03  solve (both parts): cold  3984720.4 us   best of 6:  3984720.4 us
+day 03  load (file I/O, not counted): 22.9 us
+
+3 day(s): cold total 3985289.8 us, best total 3985022.8 us -> sub-millisecond: no
+```
 
 Build artifacts (`*.o`, `*.so`, `*.a`, binaries) are ignored; `make` recreates them.
