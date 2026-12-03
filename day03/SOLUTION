@@ -1,0 +1,28 @@
+# Manifest for the parent harness: which solution to run for this day.
+day      = 3
+answer1  = 318
+answer2  = 1284
+input    = day03.in
+
+# The chosen (fastest) solution: AVX2 assembly kernels with a C loader.
+sources  = day03_solve.c day03_simd.S
+header   = day03.h
+static   = libday03.a
+shared   = libday03.so
+python  = day03.py
+build    = make libday03.a libday03.so
+cflags   = -O2 -mavx2 -mbmi -mbmi2
+requires = x86-64 with AVX2, BMI1, BMI2, POPCNT
+
+# API (C ABI, see day03.h):
+#   day03_t *day03_load(const char *path);                 I/O + allocation, untimed
+#   int      day03_solve(day03_t *d, int64_t *p1, int64_t *p2);   the timed part
+#   void     day03_free(day03_t *d);
+#   int      day03_run(const char *path, int64_t *p1, int64_t *p2); all-in-one
+load     = day03_load
+solve    = day03_solve
+free     = day03_free
+run      = day03_run
+
+# Reference (slow) implementation, for cross-checking only: day03.py
+# Example grids with known answers: test01.in .. test16.in (see day03.py tests)

@@ -1,0 +1,6 @@
+day     = 2
+input   = day02.in
+shared  = libday02.so
+python  = day02.py
+answer1 = 3384
+answer2 = 5587

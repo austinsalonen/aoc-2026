@@ -1,0 +1,13 @@
+# Build outputs (rebuild with `make`)
+*.o
+*.a
+*.so
+/harness
+/day*/day??
+/day*/bench
+__pycache__/
+*.pyc
+
+# Personal puzzle inputs (Advent of Code asks that these not be published).
+# The dayNN/test*.in example grids are public and stay tracked.
+/day*/day??.in
