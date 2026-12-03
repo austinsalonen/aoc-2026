@@ -1,4 +1,4 @@
-# day02.S -- AoC 2025 day 2 "Fulminating Farmland", x86-64 AVX2, no libc.
+# day02.S -- AoC 2026 day 2 "Fulminating Farmland", x86-64 AVX2, no libc.
 #
 # Exports the aoc.h contract: day02_load / day02_solve / day02_free.
 #

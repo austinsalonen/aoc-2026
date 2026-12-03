@@ -1,4 +1,4 @@
-# AoC 2025 Day 1 "Dusty Shed" -- x86-64 AVX2, GNU as (Intel syntax)
+# AoC 2026 Day 1 "Dusty Shed" -- x86-64 AVX2, GNU as (Intel syntax)
 #
 #   void solve(const char *buf, size_t len, uint64_t out[2]);
 #
