@@ -51,14 +51,14 @@
 </svg>
 
 <h2>Timings</h2>
-<p>Best of 201 solve calls (assembly) and best of 6 (Python), load excluded, pinned to the 4.8 GHz P-core. The <code>make run</code> output is reproduced verbatim in the <a href="https://github.com/austinsalonen/aoc-2026#timings-on-this-machine">README</a>.</p>
+<p>Best of 201 solve calls (assembly) and best of 6 (Python), load excluded, pinned to the 4.8 GHz P-core. The <code>make run</code> output is reproduced in the <a href="https://github.com/austinsalonen/aoc-2026#timings-on-this-machine">README</a>.</p>
 <table class="t">
-<tr><th>Day</th><th>Part 1</th><th>Part 2</th><th>Assembly, cold</th><th>Assembly, best</th><th>Python, best</th><th>Speed-up</th></tr>
-<tr><td>1</td><td class="num">129518750</td><td class="num">284756420</td><td class="num">1.2 µs</td><td class="num">0.6 µs</td><td class="num">167.2 µs</td><td class="num">~280×</td></tr>
-<tr><td>2</td><td class="num">3384</td><td class="num">5587</td><td class="num">0.1 µs</td><td class="num">0.0 µs</td><td class="num">135.2 µs</td><td class="num">&gt;1000×</td></tr>
-<tr><td>3</td><td class="num">318</td><td class="num">1284</td><td class="num">77.1 µs</td><td class="num">46.5 µs</td><td class="num">3984720 µs</td><td class="num">~86000×</td></tr>
-<tr><td>4 *</td><td class="num">7973</td><td class="num">1919</td><td class="num">27.5 µs</td><td class="num">14.0 µs</td><td class="num">5981 µs</td><td class="num">~430×</td></tr>
-<tr><td><strong>total</strong></td><td></td><td></td><td class="num">105.8 µs</td><td class="num"><strong>61.1 µs</strong></td><td class="num">4.0 s</td><td></td></tr>
+<tr><th>Day</th><th>Assembly, cold</th><th>Assembly, best</th><th>Python, best</th><th>Speed-up</th></tr>
+<tr><td>1</td><td class="num">1.2 µs</td><td class="num">0.6 µs</td><td class="num">167.2 µs</td><td class="num">~280×</td></tr>
+<tr><td>2</td><td class="num">0.1 µs</td><td class="num">0.0 µs</td><td class="num">135.2 µs</td><td class="num">&gt;1000×</td></tr>
+<tr><td>3</td><td class="num">77.1 µs</td><td class="num">46.5 µs</td><td class="num">3984720 µs</td><td class="num">~86000×</td></tr>
+<tr><td>4 *</td><td class="num">27.5 µs</td><td class="num">14.0 µs</td><td class="num">5981 µs</td><td class="num">~430×</td></tr>
+<tr><td><strong>total</strong></td><td class="num">105.8 µs</td><td class="num"><strong>61.1 µs</strong></td><td class="num">4.0 s</td><td></td></tr>
 </table>
 <p><small>* Day 4 was measured in a later session with the laptop in a slower power state (best of 3001 runs). Days 1 to 3 re-measured in that session came out about 1.5× slower than the figures above, so day 4 is probably nearer 10 µs under the original conditions.</small></p>
 
