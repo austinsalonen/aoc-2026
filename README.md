@@ -11,6 +11,15 @@ Two solutions per day, side by side:
 Puzzle inputs (`dayNN/dayNN.in`) are not committed, per Advent of Code's request.
 The public example grids for day 3 (`day03/test*.in`) are.
 
+## Walkthrough site
+
+`docs/` is a static site that explains each assembly solution with step-by-step
+SVG animations (parse pipelines, the day 1 min/max network, the day 3 bitmap
+kernel). Open `docs/index.html` in a browser, or serve it with
+`python3 -m http.server -d docs`. It is laid out for GitHub Pages (`docs/`
+folder on `master`). The animations use synthetic data and the public example
+grids, never the puzzle inputs.
+
 ## Layout
 
 ```

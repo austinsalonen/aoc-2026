@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 1: Dusty Shed, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a class="cur" href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a></nav>
+</div></header>
+<main>
+<h1>Day 1: Dusty Shed <small>count 3-digit IDs, multiply the three most and three least common. 0.6 µs.</small></h1>
+<p><span class="pill a">day01.s</span><span class="pill t">AVX2</span><span class="pill t">BMI2</span><span class="pill">253 lines</span></p>
+
+<p class="lede">The input is a list of IDs, one per line, every line exactly <code>ddd\n</code>. The Python version is a <code>Counter</code> and two sorts.
+The assembly version never sorts anything: it histograms the IDs 16 at a time, then runs a min/max <em>insertion network</em> over the histogram that keeps only the three largest and three smallest keys per SIMD lane, and folds the lanes together at the end.</p>
+
+<div class="callout"><p><strong>Pipeline.</strong> 1. zero a 1024 × u16 histogram. 2. parse 16 IDs per iteration and bump their counters. 3. one pass over the histogram building 16-bit keys <code>count&lt;&lt;10 | id</code>, keeping the top-3 and bottom-3 keys per lane. 4. fold 16 lanes into one. 5. if the top count hit the 6-bit limit of 63, redo 3 and 4 with exact 32-bit keys. 6. the IDs are the low bits of the surviving keys; multiply.</p></div>
+
+<h2>1. Parsing 16 IDs with three multiplies</h2>
+<p>Because every line is exactly four bytes, 32 bytes hold exactly 8 IDs and no delimiter scanning is needed. Two multiply-add instructions turn digit bytes into numbers: <code>vpmaddubsw</code> multiplies adjacent byte pairs and sums them into words, and <code>vpmaddwd</code> does the same for word pairs into dwords. The newline is multiplied by zero, so it never has to be masked away.</p>
+<div id="a1"></div>
+<p>The scatter at the end is the expensive part. Sixteen <code>inc word ptr [hist + id*2]</code> per iteration are bound by how fast the store buffer commits, about one line per cycle, which is why the parse does not get faster with wider loads.</p>
+
+<h2>2. Top-3 and bottom-3 without sorting</h2>
+<p>Every counter becomes a 16-bit key: the count in the high six bits and the ID in the low ten. Comparing keys compares counts first, then IDs, so the three largest keys are the three most common IDs. Keeping the three largest values in a lane takes five <code>min</code>/<code>max</code> instructions, an insertion network with no branches and no data-dependent shuffles. All 16 lanes run it on 16 different counters at once.</p>
+<p>For the bottom three the same network runs with <code>min</code> and <code>max</code> swapped, on <code>key − 1024</code>: that subtracts one from the count field, so a count of zero wraps to <code>0xFC00|id</code> and an ID that never appeared can never be among the three smallest.</p>
+<div id="a2"></div>
+<p>The animation uses a synthetic histogram so that the numbers are not anyone's puzzle input. The counts are small enough for the 16-bit path; on a real input where some ID appears 63 or more times the top key saturates, the code notices (<code>cmp eax, 0xFC00</code>) and reruns steps 3 and 4 with 32-bit keys, exact up to 65535 occurrences.</p>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>No parse branches.</strong> The fixed 4-byte stride turns parsing into a straight-line vector sequence; the only branch is the loop counter.</li>
+<li><strong>No sort.</strong> Top-3 of 1000 counters is 63 iterations of 10 min/max instructions per lane, then 4 fold steps. The Python version sorts 1000 items twice.</li>
+<li><strong>Keys encode the tie-break for free.</strong> Packing <code>count|id</code> means the network compares what we want to compare and carries the ID along as payload.</li>
+<li><strong>Fast path first.</strong> 16-bit keys give 16 lanes per register; the exact 32-bit path only runs when a count actually saturates.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script>
+// ---------------------------------------------------------------- anim 1: parse
+(function () {
+  const L1 = "317\n042\n317\n905\n118\n317\n042\n660\n";
+  const L2 = "042\n905\n317\n500\n118\n317\n999\n042\n";
+  const ids1 = L1.trim().split('\n').map(Number), ids2 = L2.trim().split('\n').map(Number);
+  // vpackusdw interleaves per 128-bit lane: a0-3, b0-3, a4-7, b4-7
+  const packed = [...ids1.slice(0, 4), ...ids2.slice(0, 4), ...ids1.slice(4), ...ids2.slice(4)];
+  const distinct = [...new Set([...ids1, ...ids2])].sort((a, b) => a - b);
+  const CODE = [
+    "2:      vmovdqu ymm0, [rdi + r8]         # 32 bytes = 8 lines",
+    "        vmovdqu ymm4, [rdi + r8 + 32]    # the next 8 lines",
+    "        vpsubb  ymm0, ymm0, ymm1         # byte - '0'",
+    "        vpsubb  ymm4, ymm4, ymm1",
+    "        vpmaddubsw ymm0, ymm0, ymm2      # [100,10,1,0] pairs -> words",
+    "        vpmaddubsw ymm4, ymm4, ymm2",
+    "        vpmaddwd ymm0, ymm0, ymm3        # [1,1] word pairs -> dwords",
+    "        vpmaddwd ymm4, ymm4, ymm3",
+    "        vpackusdw ymm0, ymm0, ymm4       # 16 word ids (order irrelevant)",
+    "        vextracti128 xmm4, ymm0, 1",
+    "        vmovq   rax, xmm0                # 4 ids in a GPR",
+    "        SCATTER4                         # 4x inc word ptr [hist + id*2]",
+    "        vpextrq rax, xmm0, 1",
+    "        SCATTER4",
+    "        vmovq   rax, xmm4",
+    "        SCATTER4",
+    "        vpextrq rax, xmm4, 1",
+    "        SCATTER4",
+    "        add     r8, 64",
+    "        cmp     r8, rsi",
+    "        jb      2b",
+  ];
+  const X0 = 70, W1 = 19, G = 2;
+  const show = (c, s) => c.text.textContent === '\\n' ? '↵' : s;
+  function rowBytes(ctx, y, label, vals, cls) {
+    return ctx.cells(ctx.p, { x: X0, y, n: 32, w: W1, h: 22, label, vals, cls, font: 10 });
+  }
+  const steps = [
+    { cap: "<b>Load.</b> Two 32-byte loads cover 16 lines. The stride is fixed at 4 bytes, so byte 4k+3 is always the newline.", lines: [1, 2],
+      draw(ctx) {
+        ctx.state.A = rowBytes(ctx, 24, 'ymm0', [...L1].map(c => c === '\n' ? '↵' : c), '');
+        [...L1].forEach((c, i) => { if (c === '\n') ctx.state.A.set(i, '↵', 'dim'); });
+        for (let k = 0; k < 8; k++) ctx.brace(ctx.p, X0 + k * 4 * (W1 + G) + 2, X0 + (k * 4 + 3) * (W1 + G) - 2, 48, 'line ' + k);
+        ctx.text(ctx.p, 742, 16, '+ 32 more bytes in ymm4', 'note', { 'text-anchor': 'end' });
+      } },
+    { cap: "<b>Subtract '0'</b> (ymm1 holds 32 copies of 0x30). Digit bytes become 0…9. The newline becomes 0x0A − 0x30 = 0xDA, garbage that the next step multiplies by zero.", lines: [3, 4],
+      draw(ctx) {
+        ctx.state.B = rowBytes(ctx, 82, "− '0'", [...L1].map(c => c === '\n' ? 'DA' : (c.charCodeAt(0) - 48)), 'hot');
+        [...L1].forEach((c, i) => { if (c === '\n') ctx.state.B.set(i, 'DA', 'bad'); });
+      } },
+    { cap: "<b>vpmaddubsw</b> with the repeating multiplier [100, 10, 1, 0]: each byte pair becomes one word. d0·100 + d1·10, then d2·1 + newline·0.", lines: [5, 6],
+      draw(ctx) {
+        ctx.state.A.cls('dim'); ctx.state.B.cls('');
+        [...L1].forEach((c, i) => { if (c === '\n') ctx.state.B.set(i, 'DA', 'dim'); });
+        const vals = [];
+        for (let k = 0; k < 8; k++) { const d = ids1[k]; vals.push(Math.floor(d / 100) * 100 + Math.floor(d / 10 % 10) * 10, d % 10); }
+        ctx.state.C = ctx.cells(ctx.p, { x: X0, y: 140, n: 16, w: 40, h: 22, label: 'words', vals, cls: 'hot', font: 11 });
+        for (let i = 0; i < 16; i++) { const c = ctx.state.C.cells[i]; ctx.arrow(ctx.p, X0 + (2 * i + 1) * (W1 + G), 106, c.cx, 138); }
+      } },
+    { cap: "<b>vpmaddwd</b> with [1, 1]: adjacent words add up into dwords. Eight complete IDs in ymm0; ymm4 went through the same three steps and holds " + ids2.join(' ') + ".", lines: [7, 8],
+      draw(ctx) {
+        ctx.state.B.cls('dim'); ctx.state.C.cls('');
+        ctx.state.D = ctx.cells(ctx.p, { x: X0, y: 198, n: 8, w: 82, h: 22, label: 'dwords', vals: ids1, cls: 'id', font: 12 });
+        for (let i = 0; i < 8; i++) ctx.arrow(ctx.p, ctx.state.C.cells[2 * i].cx + 21, 164, ctx.state.D.cells[i].cx, 196);
+      } },
+    { cap: "<b>vpackusdw</b> squeezes both registers into 16 words. It interleaves per 128-bit half, which is fine: the order of IDs does not matter for a histogram.", lines: [9, 10],
+      draw(ctx) {
+        ctx.state.C.cls('dim'); ctx.state.D.cls('');
+        ctx.state.E = ctx.cells(ctx.p, { x: X0, y: 256, n: 16, w: 40, h: 22, label: '16 ids', vals: packed, cls: 'id', font: 11 });
+        ctx.brace(ctx.p, X0, X0 + 4 * 42 - 2, 282, 'ymm0 lo'); ctx.brace(ctx.p, X0 + 4 * 42, X0 + 8 * 42 - 2, 282, 'ymm4 lo');
+        ctx.brace(ctx.p, X0 + 8 * 42, X0 + 12 * 42 - 2, 282, 'ymm0 hi'); ctx.brace(ctx.p, X0 + 12 * 42, X0 + 16 * 42 - 2, 282, 'ymm4 hi');
+        ctx.state.H = ctx.cells(ctx.p, { x: X0, y: 372, n: distinct.length, w: 60, h: 24, label: 'hist[id]', vals: distinct.map(() => 0), cls: '', font: 12 });
+        distinct.forEach((id, i) => ctx.text(ctx.p, ctx.state.H.cells[i].cx, 363, 'id ' + id, 'lbl m', { 'text-anchor': 'middle' }));
+        ctx.state.counts = Object.fromEntries(distinct.map(d => [d, 0]));
+      } },
+    ...[0, 1, 2, 3].map(q => ({
+      cap: `<b>Scatter ${q + 1}/4.</b> ${['vmovq rax, xmm0', 'vpextrq rax, xmm0, 1', 'vmovq rax, xmm4', 'vpextrq rax, xmm4, 1'][q]} pulls four word IDs into a GPR; four <code>inc word ptr</code> bump their counters.`,
+      lines: [11 + 2 * q, 12 + 2 * q],
+      draw(ctx) {
+        ctx.state.E.cls('dim');
+        for (let i = 0; i < 4; i++) {
+          const id = packed[q * 4 + i]; ctx.state.E.set(q * 4 + i, null, 'hot');
+          ctx.state.counts[id]++;
+          const j = distinct.indexOf(id); ctx.state.H.set(j, ctx.state.counts[id], 'res');
+          ctx.arrow(ctx.g, ctx.state.E.cells[q * 4 + i].cx, 280, ctx.state.H.cells[j].cx, 370, 'hot');
+        }
+        const words = packed.slice(q * 4, q * 4 + 4).map(v => v.toString(16).padStart(4, '0')).reverse().join(' ');
+        ctx.text(ctx.g, 742, 318, 'rax = ' + words, 'note hot', { 'text-anchor': 'end' });
+        ctx.text(ctx.g, 742, 334, 'movzx / shr / rorx split it; inc word ptr [r9 + id*2] ×4', 'note', { 'text-anchor': 'end' });
+      } })),
+    { cap: "<b>Next 64 bytes.</b> ~40 instructions per 16 IDs, and the histogram is complete when the loop ends. The padding written past the end parses as ID 0, which is cleared afterwards.", lines: [19, 20, 21],
+      draw(ctx) { ctx.state.E.cls(''); ctx.state.H.cls('res'); } },
+  ];
+  Anim('a1', { vb: '0 0 772 410', code: CODE, steps, ms: 2200 });
+})();
+
+// ---------------------------------------------------------------- anim 2: top-3 network and fold
+(function () {
+  // synthetic histogram: 1008 counters, mostly 0..6, a few favourites
+  const N = 1008, hist = new Array(N).fill(0);
+  let s = 12345; const rnd = () => (s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let i = 0; i < N; i++) hist[i] = i < 1000 ? Math.floor(rnd() * 7) : 0;
+  Object.assign(hist, { 317: 11, 42: 9, 905: 8, 660: 1, 118: 1, 7: 1 });
+  for (const z of [3, 44, 500, 701, 998]) hist[z] = 0;   // never seen
+  const key = (i) => (Math.min(hist[i], 63) << 10) | i;
+  const u16 = v => v & 0xffff;
+
+  const insMax = (M, x) => M.forEach((_, l) => {
+    const t = Math.min(M[l][0], x[l]); M[l][0] = Math.max(M[l][0], x[l]);
+    const u = Math.min(M[l][1], t); M[l][1] = Math.max(M[l][1], t); M[l][2] = Math.max(M[l][2], u); });
+  const insMin = (Nn, x) => Nn.forEach((_, l) => {
+    const t = Math.max(Nn[l][0], x[l]); Nn[l][0] = Math.min(Nn[l][0], x[l]);
+    const u = Math.max(Nn[l][1], t); Nn[l][1] = Math.min(Nn[l][1], t); Nn[l][2] = Math.min(Nn[l][2], u); });
+  const lanes = () => Array.from({ length: 16 }, () => [0, 0, 0]);
+  // run the whole per-lane pass
+  const M = lanes(), Nn = Array.from({ length: 16 }, () => [0xffff, 0xffff, 0xffff]);
+  const snaps = [];
+  for (let it = 0; it < 63; it++) {
+    const ks = Array.from({ length: 16 }, (_, l) => key(it * 16 + l));
+    insMax(M, ks); insMin(Nn, ks.map(k => u16(k - 1024)));
+    snaps.push({ counts: ks.map((_, l) => hist[it * 16 + l]), ks, M: M.map(a => a.slice()), N: Nn.map(a => a.slice()) });
+  }
+  // folds: lane permutation for each shuffle
+  const perms = [l => l ^ 8, l => l ^ 4, l => l ^ 2, l => (l & 4) ? l : l ^ 1];
+  const foldSnaps = [];
+  for (const p of perms) {
+    // like the FOLD macro: shuffle all three columns first, then insert them one by one
+    const pm = [0, 1, 2].map(r => M.map((_, l) => M[p(l)][r]));
+    pm.forEach(col => insMax(M, col));
+    const pn = [0, 1, 2].map(r => Nn.map((_, l) => Nn[p(l)][r]));
+    pn.forEach(col => insMin(Nn, col));
+    foldSnaps.push({ M: M.map(a => a.slice()), N: Nn.map(a => a.slice()) });
+  }
+  // self-check against a plain sort
+  const sorted = hist.map((c, i) => key(i)).sort((a, b) => b - a);
+  const low = hist.map((c, i) => i).filter(i => hist[i] > 0).sort((a, b) => hist[a] - hist[b] || a - b);
+  console.assert(M[0][0] === sorted[0] && M[0][1] === sorted[1] && M[0][2] === sorted[2], 'top-3 fold mismatch');
+  console.assert((Nn[0][0] & 1023) === low[0] && (Nn[0][1] & 1023) === low[1] && (Nn[0][2] & 1023) === low[2], 'bottom-3 fold mismatch');
+
+  const fmt = k => k === 0 ? '0' : k === 0xffff ? 'FFFF' : `${k >> 10}·${k & 1023}`;
+  const CODE = [
+    "3:      vmovdqa ymm0, [r9 + rax]       # 16 counts",
+    "        vpminuw ymm0, ymm0, ymm5       # saturate at 63",
+    "        vpsllw  ymm0, ymm0, 10",
+    "        vpor    ymm0, ymm0, ymm3       # key = count<<10 | id",
+    "        vpaddw  ymm3, ymm3, ymm4       # ids += 16",
+    "        INS_MAX ymm6, ymm7, ymm8, ymm0 # M1..M3",
+    "          vpminuw t,  M1, x",
+    "          vpmaxuw M1, M1, x",
+    "          vpminuw u,  M2, t",
+    "          vpmaxuw M2, M2, t",
+    "          vpmaxuw M3, M3, u",
+    "        vpsubw  ymm1, ymm0, ymm15      # (count-1)<<10 | id",
+    "        INS_MIN ymm9, ymm10, ymm11, ymm1 # N1..N3, min/max swapped",
+    "        add     eax, 32",
+    "        cmp     eax, 2016              # 1008 counters",
+    "        jb      3b",
+    "# ---- fold 16 lanes -> 1 ----",
+    "        FOLD VPERMHALVES 0x01          # lane i <-> i^8",
+    "        FOLD vpshufd     0x4E          # lane i <-> i^4",
+    "        FOLD vpshufd     0xB1          # lane i <-> i^2",
+    "        FOLD vpshuflw    0xB1          # lane i <-> i^1",
+    "# ---- saturated?  else extract ----",
+    "        vmovd   eax, xmm6",
+    "        and     eax, 0xFC00",
+    "        cmp     eax, 0xFC00",
+    "        je      slow",
+    "        and     eax, 1023              # id = low 10 bits",
+    "        imul    rax, rcx",
+    "        imul    rax, r8",
+  ];
+  const X0 = 70, W = 40, G = 2;
+  function laneRows(ctx) {
+    const st = ctx.state;
+    st.M = [0, 1, 2].map(r => ctx.cells(ctx.p, { x: X0, y: 196 + r * 25, n: 16, w: W, h: 22, label: 'M' + (r + 1), vals: Array(16).fill('0'), font: 10 }));
+    st.N = [0, 1, 2].map(r => ctx.cells(ctx.p, { x: X0, y: 288 + r * 25, n: 16, w: W, h: 22, label: 'N' + (r + 1), vals: Array(16).fill('FFFF'), font: 10 }));
+    for (let l = 0; l < 16; l++) ctx.text(ctx.p, X0 + l * (W + G) + W / 2, 188, 'lane ' + l, 'lbl', { 'text-anchor': 'middle', 'font-size': 9 });
+  }
+  function paint(ctx, snap, clsM, clsN) {
+    snap.M.forEach((_, l) => [0, 1, 2].forEach(r => ctx.state.M[r].set(l, fmt(snap.M[l][r]), clsM(l, r))));
+    snap.N.forEach((_, l) => [0, 1, 2].forEach(r => ctx.state.N[r].set(l, fmt(snap.N[l][r]), clsN(l, r))));
+  }
+  function iter(ctx, it, cls) {
+    const sn = snaps[it];
+    ctx.state.cnt.vals(sn.counts, 'dim'); ctx.state.key.vals(sn.ks.map(fmt), cls);
+    ctx.state.lblIds.textContent = `ids ${it * 16}…${it * 16 + 15}`;
+  }
+  const steps = [
+    { cap: "<b>The key.</b> A 16-bit word: six bits of count (saturated at 63) above ten bits of ID. Larger key = more common, ties broken by ID. Here: count 11, id 317.", lines: [2, 3, 4],
+      draw(ctx) {
+        const b = bits((11 << 10) | 317, 16).split('');
+        const c = ctx.cells(ctx.p, { x: X0, y: 24, n: 16, w: 20, h: 22, vals: b, label: 'key' });
+        b.forEach((_, i) => c.set(i, null, i < 6 ? 'hot' : 'id'));
+        ctx.brace(ctx.p, X0, X0 + 6 * 22 - 2, 48, 'count = 11'); ctx.brace(ctx.p, X0 + 6 * 22, X0 + 16 * 22 - 2, 48, 'id = 317');
+        ctx.text(ctx.p, 430, 38, 'key = min(count, 63) << 10 | id   =   0x2D3D', 'note');
+        ctx.state.cnt = ctx.cells(ctx.p, { x: X0, y: 100, n: 16, w: W, h: 22, label: 'counts', vals: Array(16).fill(''), font: 10 });
+        ctx.state.key = ctx.cells(ctx.p, { x: X0, y: 130, n: 16, w: W, h: 22, label: 'keys', vals: Array(16).fill(''), font: 10 });
+        ctx.state.lblIds = ctx.text(ctx.p, 742, 94, '', 'note', { 'text-anchor': 'end' });
+        laneRows(ctx);
+      } },
+    { cap: "<b>Iteration 0.</b> Load 16 counters (ids 0…15), saturate, shift, OR in the lane's ID. Sixteen keys, one per lane.", lines: [1, 2, 3, 4, 5],
+      draw(ctx) { iter(ctx, 0, 'hot'); } },
+    { cap: "<b>INS_MAX.</b> Five min/max ops insert the key into the lane's descending triple (M1 ≥ M2 ≥ M3). Branch-free: t = min(M1,x); M1 = max(M1,x); u = min(M2,t); M2 = max(M2,t); M3 = max(M3,u).", lines: [6, 7, 8, 9, 10, 11],
+      draw(ctx) { paint(ctx, { M: snaps[0].M, N: snaps[0].N.map(() => [0xffff, 0xffff, 0xffff]) }, () => 'res', () => ''); } },
+    { cap: "<b>INS_MIN</b> on key − 1024, the count field minus one. A zero count wraps to 63·id, so IDs that never appeared sort to the top and stay out of the bottom three. N1 ≤ N2 ≤ N3.", lines: [12, 13],
+      draw(ctx) { paint(ctx, snaps[0], () => '', () => 'msk'); ctx.state.key.vals(snaps[0].ks.map(k => fmt(u16(k - 1024))), 'msk'); ctx.state.lblIds.textContent = 'keys − 1024'; } },
+    { cap: "<b>Iteration 1</b> (ids 16…31). Each lane only ever sees the IDs congruent to it mod 16; the fold fixes that later.", lines: [1, 6, 13, 14, 15, 16],
+      draw(ctx) { iter(ctx, 1, 'hot'); paint(ctx, snaps[1], () => 'res', () => 'msk'); } },
+    { cap: "<b>Iteration 2</b> (ids 32…47).", lines: [1, 6, 13, 14, 15, 16],
+      draw(ctx) { iter(ctx, 2, 'hot'); paint(ctx, snaps[2], () => 'res', () => 'msk'); } },
+    { cap: "<b>… 63 iterations later</b>, 1008 counters consumed. Each lane holds its own top three and bottom three. 11·317 sits in lane 317 mod 16 = 13.", lines: [14, 15, 16],
+      draw(ctx) { iter(ctx, 62, ''); paint(ctx, snaps[62], (l) => l === 13 ? 'hot' : '', () => ''); } },
+    ...[0, 1, 2, 3].map(f => ({
+      cap: [
+        "<b>Fold 1: vperm2i128 0x01</b> swaps the 128-bit halves, so lane i sees lane i^8's triple; insert its three values. Lanes i and i^8 are now identical.",
+        "<b>Fold 2: vpshufd 0x4E</b> swaps dword pairs: lane i gets lane i^4. Groups of four lanes now agree.",
+        "<b>Fold 3: vpshufd 0xB1</b> swaps adjacent dwords: lane i gets lane i^2. All even lanes agree, all odd lanes agree.",
+        "<b>Fold 4: vpshuflw 0xB1</b> swaps adjacent words in the low half of each 128-bit lane: lane 0 gets lane 1. Lane 0 now holds the global answer.",
+      ][f], lines: [18 + f],
+      draw(ctx) {
+        ctx.state.cnt.vals(Array(16).fill(''), 'dim'); ctx.state.key.vals(Array(16).fill(''), 'dim'); ctx.state.lblIds.textContent = '';
+        const groupOf = l => [l & 7, l & 3, l & 1, 0][f];
+        paint(ctx, foldSnaps[f], (l) => groupOf(l) === 0 ? 'res' : 'dim', (l) => groupOf(l) === 0 ? 'msk' : 'dim');
+        for (let l = 0; l < 16; l++) if (groupOf(l) === 0 && l !== 0) { /* representative lanes */ }
+        ctx.text(ctx.g, 742, 160, ['lane i ← lane i^8', 'lane i ← lane i^4', 'lane i ← lane i^2', 'lane i ← lane i^1'][f], 'note hot', { 'text-anchor': 'end' });
+        ctx.text(ctx.g, 742, 176, 'dimmed lanes duplicate a highlighted one', 'note', { 'text-anchor': 'end' });
+      } })),
+    { cap: `<b>Extract.</b> M1's count is ${M[0][0] >> 10} &lt; 63, so no saturation: take the low 10 bits of each surviving key. Part 1 = ${M[0].map(k => k & 1023).join(' × ')} = ${M[0].reduce((a, k) => a * (k & 1023), 1)}; part 2 = ${Nn[0].map(k => k & 1023).join(' × ')} = ${Nn[0].reduce((a, k) => a * (k & 1023), 1)}.`, lines: [23, 24, 25, 26, 27, 28, 29],
+      draw(ctx) {
+        paint(ctx, foldSnaps[3], (l) => l === 0 ? 'res' : 'dim', (l) => l === 0 ? 'msk' : 'dim');
+        const ids = M[0].map(k => k & 1023), lo = Nn[0].map(k => k & 1023);
+        ctx.text(ctx.g, 320, 110, `top 3:    ${ids.join(', ')}   (counts ${M[0].map(k => k >> 10).join(', ')})`, 'note hot');
+        ctx.text(ctx.g, 320, 130, `bottom 3: ${lo.join(', ')}   (counts ${Nn[0].map(k => (k >> 10) + 1).join(', ')})`, 'note hot');
+        ctx.text(ctx.g, 320, 150, 'if (M1 & 0xFC00) == 0xFC00 the count saturated: redo with 32-bit keys', 'note');
+      } },
+  ];
+  Anim('a2', { vb: '0 0 772 372', code: CODE, steps, ms: 2400 });
+})();
+</script>
+</body>
+</html>

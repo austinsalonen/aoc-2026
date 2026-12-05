@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 2: Fulminating Farmland, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a class="cur" href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a></nav>
+</div></header>
+<main>
+<h1>Day 2: Fulminating Farmland <small>walk a six-colour wheel following a program; count the steps. Under 0.1 µs.</small></h1>
+<p><span class="pill a">day02.S</span><span class="pill t">AVX2</span><span class="pill t">POPCNT</span><span class="pill t">no libc</span><span class="pill">219 lines</span></p>
+
+<p class="lede">The program is a string of colour letters <code>r o y g b v</code>. You start on red and move clockwise to each letter in turn; moving to the same colour costs a full lap of 6. Part 1 is the total distance; part 2 asks for the distance after sorting the program in the cheapest order.
+The Python version walks the string. The assembly version does not walk anything: both answers come out of a closed formula whose only inputs are a count, a bit-set and the last byte, all gathered in one vector pass.</p>
+
+<h2>1. The math: distances telescope</h2>
+<p>Number the colours r=0 o=1 y=2 g=3 b=4 v=5. Moving from <code>prev</code> to <code>cur</code> costs <code>cur − prev</code> when the index goes up, and <code>6 + cur − prev</code> otherwise. Either way the <code>cur − prev</code> part is there, and summed over the whole program those terms collapse to <code>idx[last] − idx[start]</code>. What remains is a 6 for every step that did not increase the index.</p>
+<div id="b1"></div>
+<div class="callout">
+<p><strong>part 1</strong> = idx[n−1] + 6 × #{ i : idx[i] ≤ idx[i−1] }, with idx[−1] = 0 (red, the start).</p>
+<p><strong>part 2</strong> = 6n − 6 + min{ idx present, idx ≠ 0 }, or 6n if the program is all red. The cheapest order visits each colour's letters consecutively (6 each) and steps down through the colours cyclically, so the transition costs telescope to one constant plus the smallest non-red colour present.</p>
+</div>
+
+<h2>2. 32 letters per iteration</h2>
+<p>So the whole pass needs three things: how many positions have <code>idx[i] &gt; idx[i−1]</code>, which colours occur at all, and the last byte. The loop below does the first two for 32 letters at a time. The letter-to-index mapping goes through a 16-entry table lookup (<code>vpshufb</code>), fed by a 4-bit hash <code>(c ^ c&gt;&gt;1) &amp; 15</code> that happens to be collision-free for the six letters and maps the zero padding after the data to key 0, index 0, no presence bit.</p>
+<div id="b2"></div>
+<p>The zero padding is why the tail needs no masking: padding bytes map to index 0 (red), which is never <em>greater</em> than anything, and to presence bit 0, which the part 2 formula masks off anyway.</p>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>No sequential dependency.</strong> The Python walk carries <code>pos</code> from letter to letter. The formula needs only pairwise comparisons, which vectorize: the "previous letter" is the same register shifted by one byte.</li>
+<li><strong>vpshufb as a 16-entry lookup table</strong> turns 32 letters into 32 indices in one instruction, with a 3-instruction hash to make the letters fit in 4 bits.</li>
+<li><strong>Part 2 is a sort in Python</strong> and a <code>tzcnt</code> over six presence bits here.</li>
+<li><strong>No libc at all.</strong> The loader is raw <code>open</code>/<code>fstat</code>/<code>mmap</code>/<code>read</code> syscalls, and the whole input (a few thousand bytes) is a few dozen loop iterations: the solve time rounds to 0.0 µs in the harness.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script>
+const COL = { r: 0, o: 1, y: 2, g: 3, b: 4, v: 5 };
+const NAME = ['red', 'orange', 'yellow', 'green', 'blue', 'violet'];
+const HUE = ['#f56565', '#f6ad55', '#f6e05e', '#68d391', '#63b3ed', '#b794f4'];
+const key = c => ((c ^ (c >> 1)) & 15);
+const IDX_LUT = [0, 0, 0, 4, 3, 2, 0, 0, 1, 0, 0, 0, 0, 5, 0, 0];
+const BIT_LUT = [0, 0, 0, 0x10, 0x08, 0x04, 0, 0, 0x02, 0, 0, 0x01, 0, 0x20, 0, 0];
+// reference walks (the Python solution)
+function walk(prog) { let pos = 0, d = 0; for (const c of prog) { const i = COL[c]; d += i > pos ? i - pos : 6 + i - pos; pos = i; } return d; }
+function part2ref(prog) { const order = 'rvbgyo'; return walk([...prog].sort((a, b) => order.indexOf(a) - order.indexOf(b)).join('')); }
+
+// ---------------------------------------------------------------- anim 1: the wheel
+(function () {
+  const prog = 'obbvb';                      // the puzzle's example: 16 steps
+  const CX = 150, CY = 160, R = 95;
+  const pt = (i, r = R) => { const a = (i / 6) * 2 * Math.PI - Math.PI / 2; return [CX + r * Math.cos(a), CY + r * Math.sin(a)]; };
+  const moves = [];
+  { let pos = 0; for (const c of prog) { const i = COL[c]; moves.push({ from: pos, to: i, up: i > pos, cost: i > pos ? i - pos : 6 + i - pos }); pos = i; } }
+  function setup(ctx) {
+    const w = ctx.el('g'); ctx.p.appendChild(w);
+    ctx.state.arcs = ctx.el('g'); ctx.p.appendChild(ctx.state.arcs);
+    ctx.state.tbl = ctx.el('g'); ctx.p.appendChild(ctx.state.tbl);
+    w.appendChild(ctx.el('circle', { cx: CX, cy: CY, r: R, fill: 'none', stroke: 'var(--line)', 'stroke-width': 2 }));
+    for (let i = 0; i < 6; i++) {
+      const [x, y] = pt(i);
+      w.appendChild(ctx.el('circle', { cx: x, cy: y, r: 16, fill: HUE[i], stroke: 'var(--bg)', 'stroke-width': 3 }));
+      w.appendChild(ctx.el('text', { x, y: y + 1, text: 'roygbv'[i] + i, class: 'lbl b m', 'text-anchor': 'middle', 'dominant-baseline': 'central', fill: '#111' }));
+    }
+    ctx.text(w, CX, CY - 8, 'clockwise', 'lbl', { 'text-anchor': 'middle' });
+    ctx.text(w, CX, CY + 10, 'r → o → y → g → b → v → r', 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+    // table header
+    const X = 330;
+    ['step', 'prev → cur', 'idx up?', 'cost', 'total'].forEach((t, i) => ctx.text(w, X + [0, 45, 150, 225, 330][i], 40, t, 'lbl b'));
+    ctx.state.X = X;
+  }
+  function arc(ctx, from, to, hot) {
+    let span = (to - from + 6) % 6; if (span === 0) span = 6;
+    const [x1, y1] = pt(from, R + 24), [x2, y2] = pt(to, R + 24);
+    const large = span > 3 ? 1 : 0;
+    const d = span === 6
+      ? `M${x1} ${y1} A${R + 24} ${R + 24} 0 1 1 ${pt(from + 3, R + 24).join(' ')} A${R + 24} ${R + 24} 0 1 1 ${x1} ${y1}`
+      : `M${x1} ${y1} A${R + 24} ${R + 24} 0 ${large} 1 ${x2} ${y2}`;
+    const p = ctx.el('path', { d, fill: 'none', stroke: hot ? 'var(--acc)' : 'var(--fg3)', 'stroke-width': hot ? 3 : 1.5, 'marker-end': 'url(#arr)', opacity: hot ? 1 : .5 });
+    ctx.state.arcs.appendChild(p);
+  }
+  function pointer(ctx, i) {
+    const [x, y] = pt(i, R - 30);
+    ctx.g.appendChild(ctx.el('circle', { cx: x, cy: y, r: 6, fill: 'var(--acc)' }));
+  }
+  const steps = [
+    { cap: `<b>Start on red.</b> Program <code>${prog}</code>. Every letter is a move to that colour, clockwise; landing on the colour you are already on costs a whole lap.`,
+      draw(ctx) { pointer(ctx, 0); } },
+    ...moves.map((m, k) => ({
+      cap: `<b>Move ${k + 1}: ${NAME[m.from]} → ${NAME[m.to]}.</b> ${m.up ? `Index goes up (${m.from} → ${m.to}): cost ${m.to} − ${m.from} = ${m.cost}.` : `Index does not go up (${m.from} → ${m.to}): cost 6 + ${m.to} − ${m.from} = ${m.cost}.`}`,
+      draw(ctx) {
+        ctx.state.arcs.replaceChildren();
+        for (let j = 0; j < k; j++) arc(ctx, moves[j].from, moves[j].to, false);
+        arc(ctx, m.from, m.to, true); pointer(ctx, m.to);
+        const X = ctx.state.X, y = 66 + k * 24;
+        const total = moves.slice(0, k + 1).reduce((a, q) => a + q.cost, 0);
+        const g = ctx.el('g');
+        ctx.text(g, X, y, String(k + 1), 'lbl m');
+        ctx.text(g, X + 45, y, `${'roygbv'[m.from]}(${m.from}) → ${'roygbv'[m.to]}(${m.to})`, 'lbl m');
+        ctx.text(g, X + 150, y, m.up ? 'yes' : 'no  (+6)', m.up ? 'lbl m' : 'note hot');
+        ctx.text(g, X + 225, y, m.up ? `${m.to}−${m.from} = ${m.cost}` : `6+${m.to}−${m.from} = ${m.cost}`, 'lbl m');
+        ctx.text(g, X + 330, y, String(total), 'lbl b m');
+        ctx.state.tbl.appendChild(g);
+      } })),
+    { cap: `<b>Telescope.</b> The <code>cur − prev</code> terms sum to idx[last] − idx[start] = ${COL[prog[prog.length - 1]]} − 0. Add 6 for each of the ${moves.filter(m => !m.up).length} non-increasing steps: ${COL[prog[prog.length - 1]]} + 6 × ${moves.filter(m => !m.up).length} = ${walk(prog)}. Same answer, no walk.`,
+      draw(ctx) {
+        ctx.state.arcs.replaceChildren(); for (const m of moves) arc(ctx, m.from, m.to, false); pointer(ctx, moves[moves.length - 1].to);
+        const X = ctx.state.X, y = 66 + moves.length * 24 + 14;
+        ctx.text(ctx.g, X, y, `Σ(cur − prev)       = idx[last] − 0 = ${COL[prog[prog.length - 1]]}`, 'note hot');
+        ctx.text(ctx.g, X, y + 18, `+ 6 × non-increasing = 6 × ${moves.filter(m => !m.up).length} = ${6 * moves.filter(m => !m.up).length}`, 'note hot');
+        ctx.text(ctx.g, X, y + 40, `part 1 = ${walk(prog)}`, 'lbl b m', { 'font-size': 14 });
+      } },
+  ];
+  Anim('b1', { vb: '0 0 720 300', setup, steps, ms: 1600 });
+})();
+
+// ---------------------------------------------------------------- anim 2: the vector loop
+(function () {
+  const prog = 'obbvbryggorvbbyoovvrgbyrobgvyrbo';      // 32 letters, invented
+  const bytes = [...prog].map(c => c.charCodeAt(0));
+  const keys = bytes.map(key), idx = keys.map(k => IDX_LUT[k]), bit = keys.map(k => BIT_LUT[k]);
+  const prev = idx.map((_, i) => i === 0 ? 0 : idx[i - 1]);     // lane 0: previous chunk's lane 31 (0 = 'r' at the start)
+  const gt = idx.map((v, i) => v > prev[i] ? 1 : 0);
+  const mask = gt.reduce((m, b, i) => m | (b << i), 0) >>> 0;
+  const present = bit.reduce((a, b) => a | b, 0);
+  const n = prog.length, greater = gt.reduce((a, b) => a + b, 0);
+  const p1 = idx[n - 1] + 6 * (n - greater);
+  const tz = Math.clz32(0) - 0; // unused
+  const m2 = (present & 0x3e) | 0x40, tzc = 31 - Math.clz32(m2 & -m2);
+  const p2 = 6 * n - 6 + tzc;
+  console.assert(p1 === walk(prog), 'part1 formula mismatch', p1, walk(prog));
+  console.assert(p2 === part2ref(prog), 'part2 formula mismatch', p2, part2ref(prog));
+
+  const CODE = [
+    ".Lloop: vmovdqa ymm0, [r9 + rcx]           # 32 raw bytes",
+    "        vpsrlw  ymm1, ymm0, 1",
+    "        vpxor   ymm1, ymm1, ymm0",
+    "        vpand   ymm1, ymm1, ymm7           # key = (c ^ c>>1) & 15",
+    "        vpshufb ymm2, ymm6, ymm1           # idx 0..5  (16-entry LUT)",
+    "        vpshufb ymm1, ymm5, ymm1           # 1 << idx",
+    "        vpor    ymm3, ymm3, ymm1           # presence bits",
+    "        vperm2i128 ymm1, ymm4, ymm2, 0x21  # [prev.hi | cur.lo]",
+    "        vpalignr ymm1, ymm2, ymm1, 15      # idx shifted right one byte = prev",
+    "        vmovdqa ymm4, ymm2",
+    "        vpcmpgtb ymm1, ymm2, ymm1          # cur > prev",
+    "        vpmovmskb r10d, ymm1",
+    "        popcnt  r10d, r10d",
+    "        add     eax, r10d",
+    "        add     rcx, 32",
+    "        cmp     rcx, r8",
+    "        jb      .Lloop",
+    "# part1 = idx[n-1] + 6 * (n - greater)",
+    "        mov     rcx, r8",
+    "        sub     rcx, rax",
+    "        lea     rcx, [rcx + rcx*2]",
+    "        add     rcx, rcx                   # * 6",
+    "        movzx   eax, byte ptr [r9 + r8 - 1]",
+    "        ... hash + LUT on the last byte ...",
+    "        add     rax, rcx",
+    "# part2 = 6n - 6 + tzcnt((present & 0x3e) | 0x40)",
+    "        vextracti128 xmm0, ymm3, 1",
+    "        vpor    xmm0, xmm0, ymm3           # fold 32 lanes -> 1 byte",
+    "        ...",
+    "        and     eax, 0x3e",
+    "        or      eax, 0x40",
+    "        tzcnt   eax, eax",
+    "        lea     rcx, [r8 + r8*2]",
+    "        lea     rax, [rax + rcx*2 - 6]",
+  ];
+  const X0 = 70, W = 19, G = 2;
+  const row = (ctx, y, label, vals, cls, font = 10) => ctx.cells(ctx.p, { x: X0, y, n: 32, w: W, h: 22, label, vals, cls, font });
+  const hx = v => v.toString(16).toUpperCase().padStart(2, '0');
+  const colorIdx = (r, arr) => arr.forEach((v, i) => { r.cells[i].rect.style.fill = HUE[v] + '55'; r.cells[i].rect.style.stroke = HUE[v]; });
+  const steps = [
+    { cap: "<b>Load 32 letters.</b> The data is 32-byte aligned and followed by at least 32 zero bytes, so the loop never needs a tail.", lines: [1],
+      draw(ctx) {
+        ctx.state.A = row(ctx, 24, 'bytes', [...prog], '', 11);
+        colorIdx(ctx.state.A, idx);
+        ctx.state.B = row(ctx, 50, 'hex', bytes.map(hx), 'dim', 9);
+      } },
+    { cap: "<b>Hash to 4 bits:</b> key = (c ^ c&gt;&gt;1) &amp; 15. The shift is a 16-bit <code>vpsrlw</code> (AVX2 has no byte shift) but the stray bit lands in bit 7 and the AND discards it. r→B, o→8, y→5, g→4, b→3, v→D: six distinct keys.", lines: [2, 3, 4],
+      draw(ctx) { ctx.state.K = row(ctx, 86, 'key', keys.map(k => k.toString(16).toUpperCase()), 'hot'); } },
+    { cap: "<b>vpshufb</b> uses each key as an index into a 16-byte table held in a register: a 32-way parallel lookup. The table maps the six keys to indices 0…5 and everything else to 0.", lines: [5],
+      draw(ctx) {
+        ctx.state.K.cls('');
+        ctx.state.I = row(ctx, 112, 'idx', idx, 'res');
+        const lut = ctx.cells(ctx.p, { x: X0, y: 262, n: 16, w: 28, h: 22, label: 'LUT', vals: IDX_LUT, font: 10 });
+        for (let i = 0; i < 16; i++) { ctx.text(ctx.p, lut.cells[i].cx, 256, i.toString(16).toUpperCase(), 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 }); if (IDX_LUT[i] || i === 0xB) lut.set(i, null, 'res'); }
+        ctx.state.lut = lut;
+      } },
+    { cap: "<b>Second lookup, same keys:</b> 1 &lt;&lt; idx. OR-ing these into ymm3 accumulates which colours occur anywhere in the program. Key 0 (padding) yields no bit.", lines: [6, 7],
+      draw(ctx) {
+        ctx.state.I.cls('');
+        ctx.state.P = row(ctx, 138, '1<<idx', bit.map(hx), 'msk', 9);
+        ctx.state.lut.vals(BIT_LUT.map(hx), ''); BIT_LUT.forEach((v, i) => v && ctx.state.lut.set(i, null, 'msk'));
+        ctx.state.pres = ctx.cells(ctx.p, { x: 630, y: 262, n: 6, w: 20, h: 22, label: 'present', vals: bits(present, 6).split(''), font: 10 });
+        bits(present, 6).split('').forEach((b, i) => ctx.state.pres.set(i, null, b === '1' ? 'one' : 'zero'));
+        ['v', 'b', 'g', 'y', 'o', 'r'].forEach((c, i) => ctx.text(ctx.p, ctx.state.pres.cells[i].cx, 256, c, 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 }));
+      } },
+    { cap: "<b>The previous letter</b> is this register shifted right by one byte. <code>vpalignr</code> only shifts within 128-bit halves, so <code>vperm2i128</code> first builds [prev.hi | cur.lo] to supply the bytes that cross the half boundary. Lane 0 gets the last byte of the previous chunk (0 = red before the first).", lines: [8, 9, 10],
+      draw(ctx) {
+        ctx.state.P.cls('dim');
+        ctx.state.V = row(ctx, 164, 'prev', prev, 'hot');
+        ctx.state.V.set(0, null, 'msk'); ctx.state.V.set(16, null, 'msk');
+        ctx.text(ctx.g, X0 + 16 * (W + G) + W / 2, 200, '↑ lanes 0 and 16 come from vperm2i128: the previous byte is in the other 128-bit half (or the previous chunk)', 'note', { 'text-anchor': 'middle' });
+      } },
+    { cap: "<b>vpcmpgtb</b>: a byte of 0xFF where cur &gt; prev. These are exactly the steps that did not pay the extra 6.", lines: [11],
+      draw(ctx) {
+        ctx.state.V.cls('');
+        ctx.state.Gt = row(ctx, 196, 'cur>prev', gt.map(b => b ? 'FF' : '00'), '', 9);
+        gt.forEach((b, i) => ctx.state.Gt.set(i, null, b ? 'one' : 'zero'));
+      } },
+    { cap: `<b>vpmovmskb</b> collects the 32 sign bits into a GPR and <b>popcnt</b> counts them: ${greater} increasing steps in this chunk, added to eax. Four instructions for 32 letters.`, lines: [12, 13, 14, 15, 16, 17],
+      draw(ctx) {
+        ctx.text(ctx.g, X0, 234, `r10d = ${bits(mask, 32)}   popcnt = ${greater}   eax += ${greater}`, 'note hot');
+      } },
+    { cap: `<b>After the loop, part 1</b> = idx[n−1] + 6 × (n − greater) = ${idx[n - 1]} + 6 × (${n} − ${greater}) = <b>${p1}</b>, treating these 32 letters as the whole program. The Python walk over the same string gives ${walk(prog)}.`, lines: [18, 19, 20, 21, 22, 23, 24, 25],
+      draw(ctx) {
+        ctx.state.Gt.cls('dim'); ctx.state.A.set(31, null, 'hot');
+        ctx.text(ctx.g, X0, 234, `last letter '${prog[n - 1]}' = idx ${idx[n - 1]};  n = ${n};  greater = ${greater};  part 1 = ${idx[n - 1]} + 6·${n - greater} = ${p1}`, 'note hot');
+      } },
+    { cap: `<b>Part 2</b> folds the presence bytes to one, keeps bits 1…5 (drop red), sets bit 6 as a sentinel, and <code>tzcnt</code> finds the smallest non-red colour present: ${tzc} (${NAME[tzc]}). 6n − 6 + ${tzc} = <b>${p2}</b>; sorting then walking gives ${part2ref(prog)}.`, lines: [26, 27, 28, 29, 30, 31, 32, 33, 34],
+      draw(ctx) {
+        ctx.state.A.cls(''); colorIdx(ctx.state.A, idx);
+        ctx.state.P.cls('msk');
+        ctx.text(ctx.g, X0, 234, `present = ${bits(present, 6)}b  → & 0x3e | 0x40 = ${bits(m2, 7)}b  → tzcnt = ${tzc}  → 6·${n} − 6 + ${tzc} = ${p2}`, 'note hot');
+      } },
+  ];
+  Anim('b2', { vb: '0 0 772 300', code: CODE, steps, ms: 2400 });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 4: Perilous Pier, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a class="cur" href="day04.html">Day 4</a></nav>
+</div></header>
+<main>
+<h1>Day 4: Perilous Pier <small>repair damaged barcodes with the fewest printer instructions: the smallest period of a string with wildcards. 14 µs.</small></h1>
+<p><span class="pill a">day04.S</span><span class="pill t">AVX2</span><span class="pill t">BMI1/2</span><span class="pill t">no libc</span><span class="pill">400 lines</span></p>
+
+<p class="lede">Each line is a barcode over six colours <code>r o y g b v</code>, with <code>?</code> where the print is unreadable. The printer repeats a short list of instructions until the barcode is long enough, and charges per instruction, so the cost of a barcode is the length of the shortest list that reproduces every readable colour. Part 1 sums the costs; part 2 asks the cost of every barcode glued into one 20 000-character string.
+The Python version tries each period and walks the residue classes. The assembly version does the same thing, but tests seven periods of four barcodes in a handful of register instructions, and lets part 2 kill almost every candidate period with a single 32-byte compare.</p>
+
+<h2>1. The cost is the smallest consistent period</h2>
+<p>A list of p instructions prints position i as instruction i mod p. So two readable colours at positions i and j can only disagree if i and j differ mod p; a barcode fits period p exactly when every residue class holds at most one distinct colour, counting <code>?</code> as nothing. The cost is the smallest such p, and p = length always fits.</p>
+<p>One subtlety drives the whole design: a <code>?</code> is compatible with everything, but that compatibility is not transitive. <code>r?g</code> has compatible neighbours at period 1, yet positions 0 and 2 land in the same class and disagree. Comparing neighbours is therefore necessary but not sufficient; you must compare every pair at distance p, 2p, 3p, ….</p>
+<div id="a1"></div>
+
+<h2>2. Part 1: four barcodes per register</h2>
+<p>Every barcode in the input is at most eight letters, so a barcode is a qword. The parse loop finds newlines with <code>vpcmpeqb</code>/<code>vpmovmskb</code>, loads each line's qword, zeroes the bytes past its end with <code>bzhi</code>, and rotates it into lane 0 of a ymm register (<code>vpermq</code> then <code>vpblendd</code>). Every fourth line the register is full, and one straight-line routine scores all four.</p>
+<p>The routine first maps letters to one-hot bits with the day 2 hash and a <code>vpshufb</code> table: <code>?</code> and padding become 0. Then for each period p it ORs the qword with itself shifted by 8p, 16p, … bits, so byte j of the result is the union of the colours in residue class j. A byte with two bits set is a conflict. The byte test is a SWAR trick: <code>((F | 0x80) − 0x01) &amp; F</code> is zero for every byte that is 0 or a single bit, and the 0x80 stops the subtraction borrowing across lanes. Periods are tried from 7 down to 1, and each fitting period is blended into the lane's cost, so the smallest one is the last to write.</p>
+<div id="a2"></div>
+<p>The first version of this routine queued the four qwords through the stack and reloaded them as one 32-byte vector. That costs a store-forwarding stall on every group: a load that spans several in-flight stores waits for all of them to commit, about 50 cycles here, and it made the fold the slowest part of the day. Gathering in registers removed it and took the solve from 24 µs to 14 µs.</p>
+
+<h2>3. Part 2: nearly every period dies in its first compare</h2>
+<p>The concatenation is 20 000 characters and its cost is 1919, so the naive residue-class check would touch tens of millions of bytes. Instead the general routine compares the string with itself shifted by p: 32 lanes at a time, a lane is fine if the two bytes are equal or either is <code>?</code>, and one <code>vpmovmskb</code> says whether all 32 are fine. If not, p is dead. Two thirds of the input is <code>?</code>, yet with six colours a random pair of readable letters disagrees most of the time, so almost every p is rejected by the very first vector. Only a p that survives shift p goes on to shifts 2p, 3p, … (the non-transitivity from section 1), and only the true period survives them all.</p>
+<p>The string below is synthetic (period 7, 40 letters); the real one has 1918 failing periods before the answer and each costs about a dozen instructions.</p>
+<div id="a3"></div>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>Four barcodes per instruction.</strong> Short lines are qwords, so the fold of residue classes is a qword shift and OR, and a ymm holds four of them. Seven periods, each a few shifts, an OR, and the five-instruction byte test: about 70 vector instructions per four lines.</li>
+<li><strong>No per-byte loop anywhere.</strong> The byte-has-two-bits test is arithmetic on the whole register; the one-hot mapping is a <code>vpshufb</code>; the newline scan is a compare and a mask.</li>
+<li><strong>Early exit on the common case.</strong> Part 2 tests candidate periods cheapest-first and bails at the first conflicting lane. The expensive full check runs once, for the answer.</li>
+<li><strong>Gather in registers, not through memory.</strong> Storing four qwords and reloading them as a vector stalls on store forwarding; <code>vpermq</code> + <code>vpblendd</code> builds the same vector with no memory round trip.</li>
+<li><strong>Shape the input.</strong> The loader strips trailing whitespace, zeroes it, appends a newline and pads with zeros, so every line is terminated and no loop has a tail. One pass over the lines also writes the concatenation for part 2.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script>
+const COL = { r: 0, o: 1, y: 2, g: 3, b: 4, v: 5 };
+const HUE = ['#f56565', '#f6ad55', '#f6e05e', '#68d391', '#63b3ed', '#b794f4'];
+const BIT_LUT = [0, 0, 0, 0x10, 0x08, 0x04, 0, 0, 0x02, 0, 0, 0x01, 0, 0x20, 0, 0];
+const key = c => ((c ^ (c >> 1)) & 15);
+const onehot = ch => ch === 0 ? 0 : BIT_LUT[key(ch)];
+const hx = v => v.toString(16).toUpperCase().padStart(2, '0');
+// the Python reference
+function fits(code, p) { for (let r = 0; r < p; r++) { let seen = '?'; for (let i = r; i < code.length; i += p) { const c = code[i]; if (c === '?') continue; if (seen === '?') seen = c; else if (seen !== c) return false; } } return true; }
+function cost(code) { for (let p = 1; p < code.length; p++) if (fits(code, p)) return p; return code.length; }
+function tint(cell, ch) { if (ch && ch !== '?' && ch in COL) { cell.rect.style.fill = HUE[COL[ch]] + '55'; cell.rect.style.stroke = HUE[COL[ch]]; } }
+function untint(cell) { cell.rect.style.fill = ''; cell.rect.style.stroke = ''; }
+
+// ---------------------------------------------------------------- anim 1: residue classes
+(function () {
+  const code = 'o??v???y';                   // from the puzzle's example: cost 5
+  const n = code.length, X0 = 60, W = 40, G = 6;
+  const classes = p => { const cls = []; for (let r = 0; r < p; r++) { const s = new Set(); for (let i = r; i < n; i += p) if (code[i] !== '?') s.add(code[i]); cls.push([...s]); } return cls; };
+  function setup(ctx) {
+    ctx.state.A = ctx.cells(ctx.p, { x: X0, y: 30, n, w: W, h: 30, gap: G, label: 'barcode', vals: [...code], font: 14 });
+    ctx.state.A.cells.forEach((c, i) => { tint(c, code[i]); ctx.text(ctx.p, c.cx, 22, String(i), 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 }); });
+  }
+  function showP(ctx, p) {
+    const cls = classes(p);
+    const ok = cls.every(s => s.length <= 1);
+    const F = ctx.cells(ctx.p, { x: X0, y: 150, n: p, w: W, h: 30, gap: G, label: `p = ${p}`, vals: cls.map(s => s.join('') || '·'), font: 13 });
+    cls.forEach((s, r) => { if (s.length > 1) F.set(r, null, 'bad'); else if (s.length === 1) { F.set(r, null, ''); tint(F.cells[r], s[0]); } else F.set(r, null, 'dim'); });
+    ctx.state.A.cells.forEach((c, i) => { const r = i % p; const bad = cls[r].length > 1; ctx.state.A.set(i, null, code[i] === '?' ? 'dim' : bad ? 'bad' : ''); if (code[i] !== '?' && !bad) tint(c, code[i]); else untint(c);
+      ctx.arrow(ctx.p, c.cx, 62, F.cells[r].cx, 148, bad && code[i] !== '?' ? 'hot' : (code[i] === '?' ? 'fade' : '')); });
+    ctx.text(ctx.p, X0, 215, ok ? `every class holds at most one colour: p = ${p} fits` : `class${cls.filter(s => s.length > 1).length > 1 ? 'es' : ''} ${cls.map((s, r) => s.length > 1 ? r : null).filter(x => x != null).join(', ')} hold two colours: p = ${p} fails`, ok ? 'note hot' : 'note');
+    ctx.state.F = F; return ok;
+  }
+  function clearP(ctx) { ctx.p.querySelectorAll('.arrow').forEach(e => e.remove()); if (ctx.state.F) ctx.state.F.g.remove(); ctx.p.querySelectorAll('text.note').forEach(e => { if (e.textContent.includes('fits') || e.textContent.includes('fails')) e.remove(); }); }
+  const steps = [
+    { cap: `<b>The barcode</b> <code>${code}</code>: three readable colours at positions 0, 3 and 7. Which periods are consistent with them?`, draw(ctx) {} },
+    ...[1, 2, 3, 4, 5].map(p => ({
+      cap: p < 5
+        ? `<b>p = ${p}.</b> Position i goes to class i mod ${p}. ${p === 1 ? 'Everything shares one class, and o, v, y are three different colours.' : p === 2 ? 'Class 1 collects v (position 3) and y (position 7).' : p === 3 ? 'Class 0 collects o (0) and v (3).' : 'Class 3 collects v (3) and y (7); classes 1 and 2 are all ?, which is fine.'} Fails.`
+        : `<b>p = 5 fits.</b> o, y and v each sit alone in their class (0, 2 and 3); classes 1 and 4 are empty. Any instruction list with those three letters in place works, like <code>ovyvo</code>.`,
+      draw(ctx) { clearP(ctx); showP(ctx, p); } })),
+    { cap: `<b>Cost 5.</b> Printing <code>ovyvo</code> repeated gives <code>ovyvoovy</code>, which matches every readable position. Python's <code>cost()</code> stops at the first fitting p; so does the assembly, in its own way.`,
+      draw(ctx) {
+        const out = 'ovyvoovy';
+        const R = ctx.cells(ctx.p, { x: X0, y: 240, n, w: W, h: 30, gap: G, label: 'printed', vals: [...out], font: 14 });
+        R.cells.forEach((c, i) => { tint(c, out[i]); if (code[i] !== '?') R.set(i, null, 'res'); });
+        ctx.text(ctx.g, X0 + 8 * (W + G) + 10, 260, `cost(${code}) = ${cost(code)}`, 'note hot');
+      } },
+  ];
+  Anim('a1', { vb: '0 0 760 290', setup, steps, ms: 2200 });
+})();
+
+// ---------------------------------------------------------------- anim 2: the 4-lane fold
+(function () {
+  const lines = ['?rv', 'o??v???y', '??bg?v??', '??b?????'];    // the example's short barcodes
+  const words = lines.map(l => { const a = Array(8).fill(0); [...l].forEach((c, i) => a[i] = c.charCodeAt(0)); return a; });
+  const W1 = words.map(w => w.map(onehot));
+  const fold = (w, p) => { const F = w.slice(); for (let s = p; s < 8; s += p) for (let j = 0; j + s < 8; j++) F[j] |= w[j + s]; return F; };
+  const twobits = b => (b & (b - 1)) !== 0;
+  const expect = lines.map(cost);
+  const CODE = [
+    "# per line (the parse loop)",
+    "        mov     rax, [rbx]                # the line + junk past its end",
+    "        lea     r13d, [rsi*8]",
+    "        bzhi    rax, rax, r13             # zero the junk",
+    "        vmovq   xmm0, rax",
+    "        vpermq  ymm3, ymm3, 0x93          # rotate the queue up one lane",
+    "        vpblendd ymm3, ymm3, ymm0, 0x03   # drop the line into lane 0",
+    "        dec     r12d",
+    "        jnz     .Lline_done",
+    "        call    .Lgroup                   # four lines queued",
+    "",
+    ".Lgroup:",
+    "        vpsrlw  ymm1, ymm3, 1",
+    "        vpxor   ymm1, ymm1, ymm3",
+    "        vpand   ymm1, ymm1, ymm12         # key = (c ^ c>>1) & 15",
+    "        vpshufb ymm0, ymm11, ymm1         # W: 1 << colour, 0 for '?'",
+    "        vmovdqa ymm7, [rip + .Lq8]        # cost = 8 unless a smaller p fits",
+    "        vpsrlq  ymm1, ymm0, 56            # p = 7: F = W | W>>56",
+    "        vpor    ymm1, ymm1, ymm0",
+    "        PASSV   7",
+    "        ...                               # p = 6, 5, 4: one shift each",
+    "        vpsrlq  ymm1, ymm0, 24            # p = 3: shifts 24, 48",
+    "        vpsrlq  ymm2, ymm0, 48",
+    "        vpor    ymm1, ymm1, ymm0",
+    "        vpor    ymm1, ymm1, ymm2",
+    "        PASSV   3",
+    "        vpsrlq  ymm1, ymm0, 16            # p = 2: shifts 16, 32, 48",
+    "        vpor    ymm1, ymm1, ymm0",
+    "        vpsrlq  ymm2, ymm1, 32",
+    "        vpor    ymm1, ymm1, ymm2",
+    "        PASSV   2",
+    "        vpsrlq  ymm1, ymm0, 8             # p = 1: OR of all bytes",
+    "        vpor    ymm1, ymm1, ymm0",
+    "        vpsrlq  ymm2, ymm1, 16",
+    "        vpor    ymm1, ymm1, ymm2",
+    "        vpsrlq  ymm2, ymm1, 32",
+    "        vpor    ymm1, ymm1, ymm2",
+    "        PASSV   1                         # smallest p wins: blended last",
+    "        vpaddq  ymm8, ymm8, ymm7",
+    "        ret",
+    "",
+    ".macro PASSV p                            # one period test, four lanes",
+    "        vpor    ymm2, ymm1, ymm10         # F | 0x80..",
+    "        vpsubb  ymm2, ymm2, ymm9          # - 0x01..  (no lane borrows)",
+    "        vpand   ymm2, ymm2, ymm1          # nonzero iff a byte has 2 bits",
+    "        vpcmpeqq ymm2, ymm2, ymm6         # lane fits?",
+    "        vpblendvb ymm7, ymm7, [p x4], ymm2",
+    ".endm",
+  ];
+  const X0 = 70, XF = 360, XR = 640, W = 26, G = 2, Y0 = 46, DY = 30;
+  const row = (ctx, x, y, label, vals, cls, font = 10) => ctx.cells(ctx.p, { x, y, n: 8, w: W, h: 24, label, vals, cls, font });
+  function setup(ctx) {
+    ctx.state.lanes = lines.map((l, k) => row(ctx, X0, Y0 + k * DY, `lane ${k}`, [...l.padEnd(8, '·')], '', 12));
+    ctx.state.lanes.forEach((r, k) => r.cells.forEach((c, i) => { if (i < lines[k].length) tint(c, lines[k][i]); else r.set(i, null, 'dim'); }));
+    for (let i = 0; i < 8; i++) ctx.text(ctx.p, X0 + i * (W + G) + W / 2, 36, String(i), 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+    ctx.state.title = ctx.text(ctx.p, X0, 24, 'ymm3: four lines, one per qword lane', 'lbl b');
+    ctx.state.res = ctx.cells(ctx.p, { x: XR, y: Y0, n: 1, w: 40, h: 24, label: '', vals: [''] });
+    ctx.state.res.g.remove();
+  }
+  function drawF(ctx, p) {
+    if (ctx.state.F) ctx.state.F.forEach(r => r.g.remove());
+    const verdict = [];
+    ctx.state.F = W1.map((w, k) => {
+      const F = fold(w, p);
+      const r = row(ctx, XF, Y0 + k * DY, k === 0 ? `F, p=${p}` : '', F.map(hx), '', 9);
+      let bad = false;
+      F.forEach((b, j) => { if (twobits(b)) { r.set(j, null, 'bad'); bad = true; } else if (b) r.set(j, null, 'msk'); else r.set(j, null, 'dim'); });
+      verdict.push(!bad); return r;
+    });
+    ctx.state.cost = ctx.state.cost || [8, 8, 8, 8];
+    verdict.forEach((ok, k) => { if (ok) ctx.state.cost[k] = p; });
+    ctx.state.resCells && ctx.state.resCells.forEach(r => r.g.remove());
+    ctx.state.resCells = ctx.state.cost.map((c, k) => { const r = ctx.cells(ctx.p, { x: XR, y: Y0 + k * DY, n: 1, w: 40, h: 24, label: k === 0 ? 'cost' : '', vals: [c], font: 12 }); r.set(0, null, verdict[k] ? 'res' : (c < 8 ? '' : 'dim')); return r; });
+    for (let i = 0; i < 8; i++) ctx.text(ctx.g, XF + i * (W + G) + W / 2, 36, String(i), 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+    return verdict;
+  }
+  const pcap = {
+    7: 'Only byte 0 changes: F[0] = W[0] | W[7]. Lane 1 (<code>o</code> and <code>y</code>) gets two bits there and fails; the others fit, so their cost drops to 7 for now.',
+    6: 'F[0] = W[0] | W[6], F[1] = W[1] | W[7]. Lane 1 now puts o, v and y in three different classes, so everything fits: all costs 6.',
+    5: 'Classes {0,5} {1,6} {2,7} {3} {4}. Lane 1: o alone, y alone, v alone: fits, as section 1 found. All four fit: cost 5.',
+    4: 'Classes {0,4} {1,5} {2,6} {3,7}. Lane 1 puts <code>v</code> (3) and <code>y</code> (7) together: byte 3 is 0x24, two bits, fail. Lane 2 (<code>??bg?v??</code>) fits: b and g and v all alone. Lane 1 keeps 5.',
+    3: 'Classes {0,3,6} {1,4,7} {2,5}. Lane 1: o with v in byte 0, fail. Lane 2: b (2) with v (5) in byte 2, fail. Lanes 0 and 3 fit: cost 3.',
+    2: 'Two shifts build F = W | W>>16 | W>>32 | W>>48. Lane 0 (<code>?rv</code>): r and v are in different classes, fits: cost 2. Lane 3 fits trivially.',
+    1: 'Three shifts OR all eight bytes into byte 0: the barcode fits p = 1 iff it has at most one distinct colour. Only lane 3 (<code>??b?????</code>) does: cost 1.',
+  };
+  const steps = [
+    { cap: `<b>Gather.</b> Four lines have been rotated into the lanes of ymm3; <code>bzhi</code> zeroed the bytes past each line's end (shown as ·). Lane 1's eight letters fill its qword exactly.`, lines: [2, 3, 4, 5, 6, 7, 8, 9, 10], draw(ctx) {} },
+    { cap: `<b>One-hot.</b> The day 2 hash and <code>vpshufb</code> turn each letter into a single bit: r=01 o=02 y=04 g=08 b=10 v=20. <code>?</code> and padding map to 00, so from here on they are invisible.`, lines: [13, 14, 15, 16],
+      draw(ctx) { ctx.state.lanes.forEach((r, k) => { r.vals(W1[k].map(hx), ''); r.cells.forEach((c, i) => { untint(c); if (W1[k][i]) r.set(i, null, 'msk'); else r.set(i, null, 'dim'); }); r.cells.forEach(c => c.text.setAttribute('font-size', 9)); }); ctx.state.title.textContent = 'W = one-hot colour bits (ymm0)'; } },
+    ...[7, 6, 5, 4, 3, 2, 1].map(p => ({
+      cap: `<b>p = ${p}: F = W | W≫8p | W≫16p…</b> Byte j of F is the union of the colours in class j. ${pcap[p]} Bytes with two bits are red; <code>((F|0x80)−1)&amp;F</code> is nonzero in exactly those.`,
+      lines: p === 7 ? [17, 18, 19, 20, 43, 44, 45, 46, 47, 48] : p >= 4 ? [21, 43, 44, 45, 46, 47, 48] : p === 3 ? [22, 23, 24, 25, 26] : p === 2 ? [27, 28, 29, 30, 31] : [32, 33, 34, 35, 36, 37, 38],
+      draw(ctx) { drawF(ctx, p); } })),
+    { cap: `<b>Done:</b> costs ${expect.join(' + ')} = ${expect.reduce((a, b) => a + b, 0)}, added to a running vector sum (<code>vpaddq</code>) and reduced once at the end. With the example's long line <code>rgbrgbrgbr</code> (3, via the part 2 routine) and <code>???</code> (1) the total is 16.`, lines: [39, 40],
+      draw(ctx) { ctx.state.resCells.forEach((r, k) => { r.set(0, expect[k], 'res'); console.assert(ctx.state.cost[k] === expect[k], 'lane cost mismatch', k, ctx.state.cost[k], expect[k]); }); ctx.text(ctx.g, XR - 10, Y0 + 4 * DY + 14, `Σ = ${expect.reduce((a, b) => a + b, 0)}`, 'note hot'); } },
+  ];
+  Anim('a2', { vb: '0 0 720 190', code: CODE, setup, steps, ms: 2600 });
+})();
+
+// ---------------------------------------------------------------- anim 3: part 2, the shifted compare
+(function () {
+  const S = '?gb???gr??v?y??g?vo???g?????????????gbv?';    // synthetic, period 7
+  const n = S.length;
+  console.assert(cost(S) === 7, 'demo string period', cost(S));
+  const CODE = [
+    ".Lperiod:                                 # rdi = S, rsi = n  ->  rax = period",
+    "        mov     r13d, 1                   # p",
+    ".Lp_next:",
+    "        cmp     r13, rsi",
+    "        jae     .Lp_full                  # p >= n: n always fits",
+    "        mov     r14, r13                  # s = k*p, k = 1",
+    ".Lp_shift:",
+    "        mov     r15, rsi",
+    "        sub     r15, r14                  # bytes to compare: n - s",
+    "        lea     rdx, [rdi + r14]          # S + s",
+    "        xor     eax, eax                  # i",
+    ".Lp_vec:",
+    "        cmp     r15, 32",
+    "        jb      .Lp_tail",
+    "        vmovdqu ymm0, [rdi + rax]         # S[i..]",
+    "        vmovdqu ymm1, [rdx + rax]         # S[i+s..]",
+    "        vpcmpeqb ymm2, ymm0, ymm1         # equal",
+    "        vpcmpeqb ymm0, ymm0, ymm14        # S[i]   == '?'",
+    "        vpcmpeqb ymm1, ymm1, ymm14        # S[i+s] == '?'",
+    "        vpor    ymm2, ymm2, ymm0",
+    "        vpor    ymm2, ymm2, ymm1          # lane ok iff equal or either is '?'",
+    "        vpmovmskb ecx, ymm2",
+    "        cmp     ecx, -1",
+    "        jne     .Lp_fail                  # any conflict: p is dead",
+    "        add     rax, 32",
+    "        sub     r15, 32",
+    "        jmp     .Lp_vec",
+    ".Lp_tail:                                 # < 32 bytes left: mask lanes >= remaining",
+    "        test    r15, r15",
+    "        jz      .Lp_shift_ok",
+    "        ...     same compare ...",
+    "        vmovd   xmm4, r15d",
+    "        vpbroadcastb ymm4, xmm4",
+    "        vpcmpgtb ymm4, ymm4, ymm13        # lane valid iff idx < remaining",
+    "        vpandn  ymm2, ymm2, ymm4          # conflicts = ~ok & valid",
+    "        vptest  ymm2, ymm2",
+    "        jnz     .Lp_fail",
+    ".Lp_shift_ok:",
+    "        add     r14, r13                  # next multiple of p",
+    "        cmp     r14, rsi",
+    "        jb      .Lp_shift",
+    "        mov     rax, r13                  # every shift passed: the period",
+    "        ret",
+    ".Lp_fail:",
+    "        inc     r13",
+    "        jmp     .Lp_next",
+  ];
+  const X0 = 70, W = 19, G = 2;
+  const row = (ctx, y, label, vals, cls, font = 11) => ctx.cells(ctx.p, { x: X0, y, n: 32, w: W, h: 22, label, vals, cls, font });
+  function compare(ctx, p, s, i) {
+    ctx.p.replaceChildren();
+    const rem = n - s - i, valid = Math.min(32, rem);
+    const a = [], b = [], ok = [];
+    for (let l = 0; l < 32; l++) { const c1 = S[i + l] ?? '', c2 = S[i + s + l] ?? ''; a.push(c1); b.push(c2); ok.push(l >= valid ? null : (c1 === c2 || c1 === '?' || c2 === '?')); }
+    ctx.text(ctx.p, X0, 22, `p = ${p}   shift s = ${s}   i = ${i}   ${rem < 32 ? `tail: ${rem} lanes valid` : 'full vector'}`, 'lbl b');
+    const A = row(ctx, 34, `S[${i}..]`, a); const B = row(ctx, 62, `S[${i + s}..]`, b);
+    A.cells.forEach((c, l) => { if (l >= valid) A.set(l, l + i < n ? null : '', 'dim'); else if (a[l] === '?') A.set(l, null, 'dim'); else tint(c, a[l]); });
+    B.cells.forEach((c, l) => { if (l >= valid) B.set(l, l + i + s < n ? null : '', 'dim'); else if (b[l] === '?') B.set(l, null, 'dim'); else tint(c, b[l]); });
+    const O = row(ctx, 96, 'ok?', ok.map(v => v == null ? '' : v ? 'FF' : '00'), '', 9);
+    ok.forEach((v, l) => O.set(l, null, v == null ? 'dim' : v ? 'one' : 'bad'));
+    const first = ok.findIndex(v => v === false);
+    if (first >= 0) { A.set(first, null, 'bad'); B.set(first, null, 'bad'); untint(A.cells[first]); untint(B.cells[first]); }
+    for (let l = 0; l < 32; l++) ctx.text(ctx.p, X0 + l * (W + G) + W / 2, 130, String(l), 'lbl m', { 'text-anchor': 'middle', 'font-size': 8 });
+    return first;
+  }
+  const steps = [];
+  for (let p = 1; p <= 6; p++) {
+    const f = (() => { for (let i = 0; i < n - p; i++) if (S[i] !== '?' && S[i + p] !== '?' && S[i] !== S[i + p]) return i; })();
+    steps.push({ cap: `<b>p = ${p}:</b> compare S[i] with S[i+${p}]. Lane ${f} has <code>${S[f]}</code> against <code>${S[f + p]}</code>, neither a <code>?</code>: the mask is not all ones, <code>jne .Lp_fail</code>. One vector compare, about a dozen instructions, and p = ${p} is gone.`,
+      lines: [15, 16, 17, 18, 19, 20, 21, 22, 23, 24], draw(ctx) { const g = compare(ctx, p, p, 0); console.assert(g === f); ctx.text(ctx.g, X0, 155, `vpmovmskb → bit ${f} clear → fail`, 'note hot'); } });
+  }
+  const shifts = [];
+  for (let s = 7; s < n; s += 7) shifts.push(s);
+  shifts.forEach((s, k) => {
+    const rem = n - s;
+    if (rem >= 32) {
+      steps.push({ cap: `<b>p = 7, shift ${s} (k = ${k + 1}):</b> the first 32 lanes are all equal or wildcard, mask = all ones. Keep going.`, lines: [15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27], draw(ctx) { compare(ctx, 7, s, 0); ctx.text(ctx.g, X0, 155, 'all 32 lanes ok → next vector', 'note hot'); } });
+      steps.push({ cap: `<b>p = 7, shift ${s}, tail:</b> ${rem - 32} byte${rem - 32 === 1 ? '' : 's'} left, fewer than 32. The same compare runs on bytes past the end (readable padding) and a lane mask built with <code>vpcmpgtb</code> against 0…31 discards them. Shift ${s} passes.`, lines: [28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41], draw(ctx) { compare(ctx, 7, s, 32); ctx.text(ctx.g, X0, 155, `~ok & valid = 0 → shift ${s} ok → s += 7`, 'note hot'); } });
+    } else {
+      steps.push({ cap: `<b>p = 7, shift ${s} (k = ${k + 1}):</b> ${rem} bytes to compare, all in one masked tail vector. ${s + 7 >= n ? 'That was the last multiple of 7 below n: every pair at distance 7, 14, 21, 28, 35 agrees, so <b>the period is 7</b>.' : 'Passes; on to the next multiple of 7.'}`, lines: s + 7 >= n ? [38, 39, 40, 41, 42, 43] : [28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41], draw(ctx) { compare(ctx, 7, s, 0); ctx.text(ctx.g, X0, 155, s + 7 >= n ? `shift ${s} ok, ${s + 7} ≥ n → rax = 7` : `shift ${s} ok → s += 7`, 'note hot'); } });
+    }
+  });
+  Anim('a3', { vb: '0 0 772 170', code: CODE, steps, ms: 2200 });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Advent of Code 2026 in x86-64 assembly</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a class="cur" href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a></nav>
+</div></header>
+<main>
+<h1>Advent of Code 2026, under a millisecond <small>How the AVX2 assembly solutions work, one animation at a time.</small></h1>
+
+<p class="lede">Every day in this repository is solved twice: a plain Python reference, written by hand, and an x86-64 assembly version written by Claude with one goal: both parts in well under a millisecond on one specific laptop. These pages step through the assembly with SVG animations so the tricks are visible rather than buried in comments.</p>
+
+<div class="cards">
+  <a class="card" href="day01.html"><span class="n">DAY 1</span><h3>Dusty Shed</h3><p>Histogram 16 IDs per iteration with two multiply-adds; find the three most and least common with a min/max insertion network instead of a sort.</p><span class="pill t">0.6 µs</span><span class="pill">Python 167 µs</span></a>
+  <a class="card" href="day02.html"><span class="n">DAY 2</span><h3>Fulminating Farmland</h3><p>A colour-wheel walk whose distances telescope into a closed formula: one vector pass with a <code>vpshufb</code> lookup, a byte shift and a popcount.</p><span class="pill t">&lt;0.1 µs</span><span class="pill">Python 135 µs</span></a>
+  <a class="card" href="day03.html"><span class="n">DAY 3</span><h3>Foggy Forest</h3><p>Count squares of trees at any rotation by ANDing rows of 45°-rotated bitmaps: 256 candidate corners per instruction and no shifts in the inner loop.</p><span class="pill t">46.5 µs</span><span class="pill">Python 4.0 s</span></a>
+  <a class="card" href="day04.html"><span class="n">DAY 4</span><h3>Perilous Pier</h3><p>The smallest period of a string with wildcards. Four barcodes per register, seven periods by qword shift-and-OR and a SWAR two-bits test; part 2 kills almost every candidate period with one 32-byte compare.</p><span class="pill t">14 µs</span><span class="pill">Python 6.0 ms</span></a>
+</div>
+
+<h2>The contract</h2>
+<p>Each day builds a shared object exporting three functions. The harness <code>dlopen</code>s it, calls <code>load</code> once (file I/O and allocation, not timed), then calls <code>solve</code> repeatedly and reports the cold and best times, checking both answers against the day's manifest.</p>
+<svg viewBox="0 0 760 150" style="width:100%;max-width:760px;display:block;margin:10px 0 20px;font-family:var(--mono)">
+  <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#677187"/></marker></defs>
+  <g font-size="12">
+    <rect x="10" y="30" width="150" height="90" rx="10" fill="#161b24" stroke="#2a3344"/>
+    <text x="85" y="58" text-anchor="middle" fill="#e6e9ef" font-weight="700">harness.c</text>
+    <text x="85" y="78" text-anchor="middle" fill="#9aa4b8" font-size="11">pin to fastest P-core</text>
+    <text x="85" y="94" text-anchor="middle" fill="#9aa4b8" font-size="11">dlopen · time · check</text>
+    <rect x="300" y="10" width="200" height="130" rx="10" fill="#161b24" stroke="#2a3344"/>
+    <text x="400" y="34" text-anchor="middle" fill="#e6e9ef" font-weight="700">dayNN/libdayNN.so</text>
+    <text x="320" y="62" fill="#63b3ed">dayNN_load</text><text x="420" y="62" fill="#677187" font-size="11">(path) → handle</text>
+    <text x="320" y="88" fill="#f0b429">dayNN_solve</text><text x="420" y="88" fill="#677187" font-size="11">(h, &amp;p1, &amp;p2)</text>
+    <text x="320" y="114" fill="#9aa4b8">dayNN_free</text><text x="420" y="114" fill="#677187" font-size="11">(h)</text>
+    <path d="M160 60 L298 60" stroke="#677187" stroke-width="1.3" fill="none" marker-end="url(#arr)"/>
+    <text x="229" y="52" text-anchor="middle" fill="#9aa4b8" font-size="10">once</text>
+    <path d="M160 88 L298 88" stroke="#f0b429" stroke-width="1.6" fill="none" marker-end="url(#arr)"/>
+    <text x="229" y="80" text-anchor="middle" fill="#f0b429" font-size="10">201× , timed</text>
+    <path d="M160 114 L298 114" stroke="#677187" stroke-width="1.3" fill="none" marker-end="url(#arr)"/>
+    <rect x="560" y="30" width="190" height="90" rx="10" fill="#161b24" stroke="#2a3344"/>
+    <text x="655" y="58" text-anchor="middle" fill="#e6e9ef" font-weight="700">dayNN/SOLUTION</text>
+    <text x="655" y="78" text-anchor="middle" fill="#9aa4b8" font-size="11">input · shared · python</text>
+    <text x="655" y="94" text-anchor="middle" fill="#9aa4b8" font-size="11">answer1 · answer2</text>
+    <path d="M560 75 L502 75" stroke="#677187" stroke-width="1.3" fill="none" marker-end="url(#arr)"/>
+  </g>
+</svg>
+
+<h2>Timings</h2>
+<p>Best of 201 solve calls (assembly) and best of 6 (Python), load excluded, pinned to the 4.8 GHz P-core. The <code>make run</code> output is reproduced verbatim in the <a href="https://github.com/austinsalonen/aoc-2026#timings-on-this-machine">README</a>.</p>
+<table class="t">
+<tr><th>Day</th><th>Part 1</th><th>Part 2</th><th>Assembly, cold</th><th>Assembly, best</th><th>Python, best</th><th>Speed-up</th></tr>
+<tr><td>1</td><td class="num">129518750</td><td class="num">284756420</td><td class="num">1.2 µs</td><td class="num">0.6 µs</td><td class="num">167.2 µs</td><td class="num">~280×</td></tr>
+<tr><td>2</td><td class="num">3384</td><td class="num">5587</td><td class="num">0.1 µs</td><td class="num">0.0 µs</td><td class="num">135.2 µs</td><td class="num">&gt;1000×</td></tr>
+<tr><td>3</td><td class="num">318</td><td class="num">1284</td><td class="num">77.1 µs</td><td class="num">46.5 µs</td><td class="num">3984720 µs</td><td class="num">~86000×</td></tr>
+<tr><td>4 *</td><td class="num">7973</td><td class="num">1919</td><td class="num">27.5 µs</td><td class="num">14.0 µs</td><td class="num">5981 µs</td><td class="num">~430×</td></tr>
+<tr><td><strong>total</strong></td><td></td><td></td><td class="num">105.8 µs</td><td class="num"><strong>61.1 µs</strong></td><td class="num">4.0 s</td><td></td></tr>
+</table>
+<p><small>* Day 4 was measured in a later session with the laptop in a slower power state (best of 3001 runs). Days 1 to 3 re-measured in that session came out about 1.5× slower than the figures above, so day 4 is probably nearer 10 µs under the original conditions.</small></p>
+
+<h2>The machine</h2>
+<p>The assembly is written for the machine it is benchmarked on and uses whatever that machine offers; it is not meant to be portable beyond "x86-64 with AVX2, BMI1, BMI2 and POPCNT".</p>
+<dl class="kv">
+<dt>CPU</dt><dd>Intel Core Ultra X7 358H (Panther Lake), 16 cores, no SMT; hybrid 4.8 / 4.7 GHz P-cores and 3.7 / 3.3 GHz E-cores</dd>
+<dt>SIMD</dt><dd>AVX2 and AVX-VNNI, 256-bit. No AVX-512, which is why every hot loop is built on <code>ymm</code> registers and <code>vpmovmskb</code>/<code>vptest</code> rather than mask registers</dd>
+<dt>scalar</dt><dd>BMI1, BMI2 (<code>shlx</code>, <code>bzhi</code>, <code>blsr</code>), POPCNT, LZCNT/TZCNT</dd>
+<dt>cache</dt><dd>48 KiB L1d per P-core, 24 MiB L2, 18 MiB L3. Every input and every table fits in L2, so the kernels are instruction-bound</dd>
+<dt>toolchain</dt><dd>Linux 7.2, GCC 16.2, GNU as, Intel syntax</dd>
+</dl>
+
+<h2>Recurring tricks</h2>
+<ul>
+<li><strong>Replace the algorithm, then vectorize.</strong> None of the four days is a transliteration of the Python. Day 1 drops the sort, day 2 drops the walk, day 3 drops the pairwise search, day 4 drops the residue-class walk for a shift-and-OR. The SIMD comes after the math.</li>
+<li><strong>Table lookups in registers.</strong> <code>vpshufb</code> is a 16-entry byte table applied to 32 bytes at once; it classifies letters in days 2 and 4 and could have replaced the multiplier constants of day 1.</li>
+<li><strong>Branch on rare events only.</strong> OR several results together and <code>vptest</code> once (day 3), saturate and check once at the end (day 1), or branch on the common event when it ends the work (day 4's first-compare rejection).</li>
+<li><strong>Pay for shifts at parse time.</strong> Day 3 stores eight pre-shifted copies of each table so the inner loop is loads and ANDs only.</li>
+<li><strong>Gather in registers, not through memory.</strong> Storing four qwords and reloading them as one vector costs a store-forwarding stall on every group; building the vector with <code>vpermq</code>/<code>vpblendd</code> made day 4 1.7× faster.</li>
+<li><strong>Shape the input, not the code.</strong> Day 1 assumes a fixed line width, and the loaders leave zero or digit padding after the data so no loop has a tail case.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+</body>
+</html>

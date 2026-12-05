@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 3: Foggy Forest, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a class="cur" href="day03.html">Day 3</a><a href="day04.html">Day 4</a></nav>
+</div></header>
+<main>
+<h1>Day 3: Foggy Forest <small>count squares whose four corners are trees: axis-aligned (part 1) and any rotation (part 2). 46 µs.</small></h1>
+<p><span class="pill a">day03_simd.S</span><span class="pill a">day03_solve.c</span><span class="pill t">AVX2</span><span class="pill t">BMI1/2</span><span class="pill t">POPCNT</span><span class="pill">592 lines of asm</span></p>
+
+<p class="lede">A grid of <code>.</code> and <code>#</code>. Part 1 counts axis-aligned squares with a tree at each corner; part 2 also counts rotated ones. The Python version tries every pair of trees as a square's side and looks up the other two corners: about four seconds. The assembly version turns "are the other two corners trees?" into a bitwise AND of three rows of precomputed bitmaps and answers it for every possible opposite corner at once, 256 candidates per instruction.</p>
+
+<h2>1. One diagonal determines the square</h2>
+<p>Pick two opposite corners A=(ax,ay) and C=(cx,cy). The remaining corners are fixed: with dx = cx − ax and dy = cy − ay,
+B = ((ax+cx−dy)/2, (ay+cy+dx)/2) and D = ((ax+cx+dy)/2, (ay+cy−dx)/2). The halves are awkward in a bitmap, so switch to <em>rotated coordinates</em> p = x+y and q = x−y. There the formulas lose their divisions and, more importantly, split cleanly between A and C:</p>
+<div class="callout"><p><strong>B</strong>: p = cx + ay, q = ax − cy. &nbsp; <strong>D</strong>: p = ax + cy, q = cx − ay.</p>
+<p>So fix A and a row cy. As cx runs along that row, B's q never changes, and B's p is just cx plus a constant. "B is a tree, for every cx" is therefore <em>one row</em> of a bitmap indexed by q, shifted by ay. The same holds for D with the roles of p and q swapped.</p></div>
+<p>Each square has two diagonals, and exactly one of them, read with C on or below A's row, has cx &gt; ax. Masking X with "cx &gt; ax" counts every square exactly once. A square is axis-aligned iff its diagonal has dx = dy, so part 1 is the subset of hits at cx = ax + (cy − ay).</p>
+
+<h2>2. Building the bitmaps</h2>
+<p>The parse pass builds three bitmaps from the input. <code>rows[y]</code> has bit x set for every tree, built 32 columns at a time with <code>vpcmpeqb</code> against '#' and <code>vpmovmskb</code>. For every tree it then sets one bit in each rotated table: <code>RTq</code> is indexed by q (stored as H−1−q so it grows with cy) with bits at p, and <code>RTp</code> is indexed by p with bits at q+H−1. Rotated by 45°, the forest becomes a diamond.</p>
+<div id="c1"></div>
+
+<h2>3. The kernel: three loads, two ANDs</h2>
+<p>For a tree A and each row cy from ay down to the bottom, the inner loop computes
+X = RTq[ax−cy] ≫ ay &amp; RTp[ax+cy] ≫ (H−1−ay) &amp; rows[cy] &amp; hm[ax+1].
+Bit cx of X is set exactly when A, B, C=(cx,cy) and D are all trees. Nearly every X is zero, so the loop ORs several together and tests once; the popcount and the axis-aligned check happen only on the rare hit path.</p>
+<p>This is the public 7×7 example from part 2 (six squares, all rotated) stepped through exactly as the kernel visits it: tree by tree, row by row. The bit rows show 10 bits; the real registers hold 256.</p>
+<div id="c2"></div>
+
+<h2>4. Why there is no shift instruction in the loop</h2>
+<p>The shifts by ay and by H−1−ay change per tree, not per row, but a variable 256-bit shift is still several instructions. The code avoids them entirely: a shift by s bits is a shift by s≫3 bytes, which an unaligned load does for free by starting s≫3 bytes later, plus a shift by s&amp;7 bits, which is handled by storing each table in eight pre-shifted variants. The inner loop is then nothing but loads and ANDs, and since all three streams advance 64 bytes per row, one index register drives all of them.</p>
+<div id="c3"></div>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>Vectorized over the candidate corner.</strong> One AND tests 256 possible C positions. The Python version tests one pair at a time with two hash lookups.</li>
+<li><strong>Precomputed shifts.</strong> Eight variants × two tables × 336 rows × 64 bytes is about 344 KiB, built once in the parse pass so the hot loop has zero shuffles.</li>
+<li><strong>Branch only on a rare event.</strong> On the real input about 96,000 (tree, row) pairs produce 1,284 hits; the loop ORs 4 to 8 results into one <code>vptest</code>.</li>
+<li><strong>Lock-step groups.</strong> Trees in the same input row share ay, so the rows[] stream and the shift variants are shared. Four trees at once bring the loads per (tree, row) from 3 down to 2.25, and the loop is load-bound.</li>
+<li><strong>Everything fits in L2.</strong> The tables are read sequentially, so the loop is limited by the two 256-bit loads per cycle the core can issue, not by memory.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script src="day03.js"></script>
+<script>
+const GRID = `..#....
+....#..
+.#....#
+...#...
+#....#.
+..#....
+....#..`;
+const G = Day03.parse(GRID);
+const W = G.W, H = G.H, T = W + H - 1;
+const TREE = '#68d391';
+
+function drawGrid(ctx, x0, y0, cs, parent) {
+  const g = ctx.el('g'); (parent || ctx.p).appendChild(g);
+  for (let x = 0; x < W; x++) ctx.text(g, x0 + x * cs + cs / 2, y0 - 6, x, 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+  for (let y = 0; y < H; y++) ctx.text(g, x0 - 6, y0 + y * cs + cs / 2 + 3, y, 'lbl m', { 'text-anchor': 'end', 'font-size': 9 });
+  const cells = {};
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const r = ctx.el('rect', { x: x0 + x * cs, y: y0 + y * cs, width: cs, height: cs, fill: 'var(--bg3)', stroke: 'var(--bg)', 'stroke-width': 1 });
+    g.appendChild(r); cells[x + ',' + y] = r;
+    if (G.lines[y][x] === '#') g.appendChild(ctx.el('circle', { cx: x0 + x * cs + cs / 2, cy: y0 + y * cs + cs / 2, r: cs * .3, fill: TREE }));
+  }
+  return { g, cells, at: (x, y) => [x0 + x * cs + cs / 2, y0 + y * cs + cs / 2], x0, y0, cs };
+}
+function bitGrid(ctx, x0, y0, rows, nbits, cs, title, rowLabel) {
+  const g = ctx.el('g'); ctx.p.appendChild(g);
+  ctx.text(g, x0, y0 - 16, title, 'lbl b');
+  for (let b = 0; b < nbits; b++) ctx.text(g, x0 + b * cs + cs / 2, y0 - 4, b, 'lbl m', { 'text-anchor': 'middle', 'font-size': 7 });
+  const rs = [];
+  for (let r = 0; r < rows; r++) {
+    rs.push(ctx.cells(g, { x: x0, y: y0 + r * cs, n: nbits, w: cs - 1, h: cs - 1, gap: 1, vals: Array(nbits).fill(''), cls: 'zero', label: rowLabel ? rowLabel(r) : String(r), labelX: x0 - 3, font: 7 }));
+  }
+  return rs;
+}
+
+// ---------------------------------------------------------------- anim 1: building the bitmaps
+(function () {
+  const CODE = [
+    ".Lchunk: vmovdqu  ymm0, [rsi + rcx]       # 32 input bytes",
+    "        vpcmpeqb ymm0, ymm0, ymm15        # == '#'",
+    "        vpmovmskb eax, ymm0               # 32 tree bits",
+    "        bzhi    eax, eax, edx             # drop bits past W",
+    "        mov     [r15 + rdx], eax          # rows[y] |= bits",
+    ".Lbits: test    eax, eax",
+    "        jz      .Lnext_chunk",
+    "        tzcnt   edx, eax                  # next tree: x",
+    "        mov     [r12 + r14*4], edx        # xs[n] = x",
+    "        mov     [r13 + r14*4], ebx        # ys[n] = y",
+    "        inc     r14",
+    "        # RTq: row H-1-x+y, bit p = x+y",
+    "        ...  shlx r9d, 1, (p & 7)",
+    "        or      byte ptr [r8 + rdi], r9b",
+    "        # RTp: row p = x+y, bit x-y+H-1",
+    "        ...  shlx r9d, 1, (q+H-1 & 7)",
+    "        or      byte ptr [r8 + rdi], r9b",
+    "        blsr    eax, eax                  # clear lowest set bit",
+    "        jmp     .Lbits",
+  ];
+  const steps = [{
+    cap: "<b>The grid.</b> W = H = 7, nine trees. Coordinates are x across, y down, the same as the input bytes.", lines: [],
+    draw(ctx) {
+      ctx.state.grid = drawGrid(ctx, 24, 40, 24);
+      ctx.state.rows = bitGrid(ctx, 250, 40, H, W, 14, 'rows[y]  bit x');
+      ctx.state.rtq = bitGrid(ctx, 380, 40, T, T, 14, 'RTq[H−1−q]  bit p', r => `q=${H - 1 - r}`);
+      ctx.state.rtp = bitGrid(ctx, 590, 40, T, T, 14, 'RTp[p]  bit q+H−1', r => `p=${r}`);
+      ctx.state.note = ctx.text(ctx.p, 24, 250, '', 'note hot');
+      ctx.state.note2 = ctx.text(ctx.p, 24, 268, '', 'note');
+    }
+  }];
+  for (let y = 0; y < H; y++) {
+    const trees = G.trees.filter(t => t.y === y);
+    steps.push({
+      cap: `<b>Row ${y}:</b> compare 32 bytes with '#', <code>vpmovmskb</code> packs the compare into ${W} bits (after <code>bzhi</code> trims past W), store them as rows[${y}].`, lines: [1, 2, 3, 4, 5],
+      draw(ctx) {
+        for (let x = 0; x < W; x++) ctx.state.rows[y].set(x, G.lines[y][x] === '#' ? 1 : 0, G.lines[y][x] === '#' ? 'one' : 'zero');
+        const b = ctx.state.grid; ctx.g.appendChild(ctx.el('rect', { x: b.x0, y: b.y0 + y * b.cs, width: W * b.cs, height: b.cs, fill: 'rgba(240,180,41,.18)', stroke: 'var(--acc)' }));
+        ctx.state.note.textContent = `rows[${y}] = ${bits(Number(G.rows[y]), W)}b   (bit x, read right to left)`; ctx.state.note2.textContent = '';
+      }
+    });
+    for (const t of trees) {
+      const p = t.x + t.y, q = t.x - t.y;
+      steps.push({
+        cap: `<b>Tree (${t.x},${t.y}):</b> <code>tzcnt</code> finds it in the row bits. p = ${p}, q = ${q}. Set bit p=${p} of RTq row H−1−q = ${H - 1 - q}, and bit q+H−1 = ${q + H - 1} of RTp row p = ${p}.`, lines: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+        draw(ctx) {
+          const b = ctx.state.grid, [cx, cy] = b.at(t.x, t.y);
+          ctx.g.appendChild(ctx.el('circle', { cx, cy, r: 11, fill: 'none', stroke: 'var(--acc)', 'stroke-width': 2 }));
+          ctx.state.rtq[H - 1 - q].set(p, 1, 'one'); ctx.state.rtp[p].set(q + H - 1, 1, 'one');
+          ctx.state.rows[t.y].set(t.x, 1, 'res');
+          const r1 = ctx.state.rtq[H - 1 - q].cells[p], r2 = ctx.state.rtp[p].cells[q + H - 1];
+          for (const r of [r1, r2]) ctx.g.appendChild(ctx.el('rect', { x: r.x - 2, y: r.y - 2, width: r.w + 4, height: r.h + 4, fill: 'none', stroke: 'var(--acc)', 'stroke-width': 1.5 }));
+          ctx.state.note.textContent = `tree (x=${t.x}, y=${t.y}) → p = x+y = ${p},  q = x−y = ${q}`;
+          ctx.state.note2.textContent = `RTq[${H - 1 - q}] |= 1 << ${p}        RTp[${p}] |= 1 << ${q + H - 1}`;
+        }
+      });
+    }
+  }
+  steps.push({
+    cap: "<b>Done.</b> Both rotated tables show the forest turned 45°: RTq rows are the diagonals x−y = const, RTp rows the anti-diagonals x+y = const. Afterwards each table is copied into seven more variants, shifted right by 1…7 bits (section 4).", lines: [],
+    draw(ctx) { ctx.state.note.textContent = `${G.trees.length} trees; xs[]/ys[] list them in input order`; ctx.state.note2.textContent = 'no bit has p and q of different parity: that is why the half-coordinates of B and D never matter'; }
+  });
+  Anim('c1', { vb: '0 0 772 285', code: CODE, steps, ms: 1300 });
+})();
+
+// ---------------------------------------------------------------- anim 2: the kernel
+(function () {
+  const ST = Day03.steps(G);
+  const NB = 10;                                 // bits shown per row
+  const CODE = [
+    ".Lg1_loop:",
+    "        vmovdqu ymm8, [rdx + rcx]         # rows[cy]",
+    "        vmovdqu ymm0, [rsi + rcx]         # RTq[ax-cy] >> ay",
+    "        vpand   ymm0, ymm0, [rdi + rcx]   # & RTp[ax+cy] >> (H-1-ay)",
+    "        vpand   ymm0, ymm0, ymm8          # & rows[cy]",
+    "        vpand   ymm0, ymm0, ymm12         # & hm[ax+1]   (cx > ax)",
+    "        ... same for rows cy+1, cy+2, cy+3 into ymm1..ymm3 ...",
+    "        vpor    ymm14, ymm0, ymm1",
+    "        vpor    ymm15, ymm2, ymm3",
+    "        vpor    ymm14, ymm14, ymm15",
+    "        vptest  ymm14, ymm14              # any hit in 4 rows?",
+    "        jnz     .Lg1_hit",
+    ".Lg1_next:",
+    "        add     rcx, 256                  # 4 rows x 64 bytes",
+    "        cmp     rcx, r10",
+    "        jb      .Lg1_loop",
+    "        add     r15, 1                    # next tree",
+    "        jmp     .Ltree",
+    ".Lg1_hit:   (HITROW for each of ymm0..ymm3)",
+    "        vptest  reg, reg",
+    "        jz      .Lhr",
+    "        vmovdqu [rsp], reg",
+    "        popcnt  rax, qword ptr [rsp]      # x4 -> part2",
+    "        add     [rbp + G_PART2], rax",
+    "        bt      X, ax + (cy - ay)         # axis-aligned iff dx == dy",
+    "        adc     qword ptr [rbp + G_PART1], 0",
+  ];
+  const bitsOf = (v, n) => Array.from({ length: n }, (_, i) => Number((v >> BigInt(i)) & 1n));
+  const X0 = 330, CW = 22;
+  function brow(ctx, y, label) {
+    const c = ctx.cells(ctx.p, { x: X0, y, n: NB, w: CW - 1, h: 20, gap: 1, vals: Array(NB).fill(''), cls: 'zero', label, labelX: X0 - 6, font: 9 });
+    return c;
+  }
+  const steps = [{
+    cap: "<b>Setup.</b> Trees are visited in input order (xs[], ys[]). For each tree A, rows cy = ay … H−1 are scanned. Bit cx of a row means column cx; bit 7 and up are beyond the grid.", lines: [],
+    draw(ctx) {
+      ctx.state.grid = drawGrid(ctx, 24, 40, 26);
+      for (let b = 0; b < NB; b++) ctx.text(ctx.p, X0 + b * CW + CW / 2, 30, b, 'lbl m', { 'text-anchor': 'middle', 'font-size': 8 });
+      ctx.text(ctx.p, X0 - 6, 30, 'bit', 'lbl m', { 'text-anchor': 'end', 'font-size': 8 });
+      ctx.state.R = brow(ctx, 40, 'rows[cy]');
+      ctx.state.B = brow(ctx, 70, 'RTq ≫ ay');
+      ctx.state.D = brow(ctx, 100, 'RTp ≫ H−1−ay');
+      ctx.state.M = brow(ctx, 130, 'hm[ax+1]');
+      ctx.state.X = brow(ctx, 172, 'X = AND');
+      ctx.state.f = [40, 70, 100, 130, 172].map(y => ctx.text(ctx.p, X0 + NB * CW + 10, y + 14, '', 'note'));
+      ctx.state.part1 = 0; ctx.state.part2 = 0;
+      ctx.state.cnt = ctx.text(ctx.p, 24, 250, 'part 1 = 0    part 2 = 0', 'lbl b m', { 'font-size': 13 });
+      ctx.state.where = ctx.text(ctx.p, X0, 220, '', 'note hot');
+      ctx.state.where2 = ctx.text(ctx.p, X0, 238, '', 'note');
+      ctx.state.sq = ctx.el('g'); ctx.p.appendChild(ctx.state.sq);
+    }
+  }];
+  ST.forEach((s, i) => {
+    const { a, cy } = s, ax = a.x, ay = a.y;
+    const first = i === 0 || ST[i - 1].a !== a;
+    steps.push({
+      cap: first
+        ? `<b>Tree A = (${ax},${ay}).</b> Streams: RTq rows from q = ax−ay downwards, RTp rows from p = ax+ay upwards, both shifted so bit cx lines up with column cx. Row cy = ${cy}.`
+        : s.hits.length
+          ? `<b>Hit!</b> Row cy = ${cy}: X has bit${s.hits.length > 1 ? 's' : ''} ${s.hits.map(h => h.cx).join(', ')} set, so square${s.hits.length > 1 ? 's' : ''} with diagonal (${ax},${ay})–(${s.hits.map(h => h.cx + ',' + cy).join('), (')}) exist${s.hits.length > 1 ? '' : 's'}. popcnt adds ${s.hits.length} to part 2${s.hits.some(h => h.axis) ? '; dx = dy so part 1 too' : '; dx ≠ dy, not axis-aligned'}.`
+          : `Row cy = ${cy}: X = 0, nothing to count. (In the real loop four such rows are OR-ed and tested together.)`,
+      lines: s.hits.length ? [19, 20, 21, 22, 23, 24, 25, 26] : first ? [1, 2, 3, 4, 5, 6] : [2, 3, 4, 5, 6, 8, 9, 10, 11, 12],
+      draw(ctx) {
+        const b = ctx.state.grid, [axp, ayp] = b.at(ax, ay);
+        ctx.g.appendChild(ctx.el('rect', { x: b.x0, y: b.y0 + cy * b.cs, width: W * b.cs, height: b.cs, fill: 'rgba(240,180,41,.15)', stroke: 'var(--acc)', 'stroke-dasharray': '3 2' }));
+        ctx.g.appendChild(ctx.el('circle', { cx: axp, cy: ayp, r: 12, fill: 'none', stroke: 'var(--acc)', 'stroke-width': 2.5 }));
+        ctx.text(ctx.g, axp, ayp - 15, 'A', 'note hot', { 'text-anchor': 'middle' });
+        const rows = [[ctx.state.R, s.r, 'id'], [ctx.state.B, s.b, 'msk'], [ctx.state.D, s.d, 'msk'], [ctx.state.M, s.hm, 'dim'], [ctx.state.X, s.x, 'res']];
+        rows.forEach(([c, v, cls]) => bitsOf(v, NB).forEach((bit, k) => c.set(k, bit, bit ? (cls === 'res' ? 'bad' : cls === 'dim' ? 'msk' : 'one') : (k >= W ? 'dim' : 'zero'))));
+        bitsOf(s.x, NB).forEach((bit, k) => { if (bit) ctx.state.X.set(k, 1, 'bad'); });
+        ctx.state.f[0].textContent = `rows[${cy}]`;
+        ctx.state.f[1].textContent = `RTq[q = ${ax}−${cy} = ${ax - cy}] ≫ ${ay}`;
+        ctx.state.f[2].textContent = `RTp[p = ${ax}+${cy} = ${ax + cy}] ≫ ${H - 1 - ay}`;
+        ctx.state.f[3].textContent = `bits ≥ ${ax + 1}  (cx > ax)`;
+        ctx.state.f[4].textContent = s.hits.length ? `popcnt = ${s.hits.length}` : 'zero: no square ends in this row';
+        for (const h of s.hits) {
+          const pts = h.corners.map(([x, y]) => b.at(x, y).join(',')).join(' ');
+          ctx.state.sq.appendChild(ctx.el('polygon', { points: pts, fill: 'rgba(79,209,197,.15)', stroke: 'var(--acc2)', 'stroke-width': 2 }));
+          ctx.g.appendChild(ctx.el('polygon', { points: pts, fill: 'none', stroke: 'var(--acc3)', 'stroke-width': 3 }));
+          ctx.state.part2++; if (h.axis) ctx.state.part1++;
+        }
+        ctx.state.cnt.textContent = `part 1 = ${ctx.state.part1}    part 2 = ${ctx.state.part2}`;
+        ctx.state.where.textContent = `A = (${ax},${ay}), cy = ${cy}` + (s.hits.length ? `, hit at cx = ${s.hits.map(h => h.cx).join(', ')}` : '');
+        ctx.state.where2.textContent = s.hits.length ? `dx = ${s.hits[0].cx - ax}, dy = ${cy - ay}: B = (${s.hits[0].corners[1]}), D = (${s.hits[0].corners[3]})` : `rcx += 64: the three streams advance one row together`;
+      }
+    });
+  });
+  steps.push({
+    cap: `<b>All trees done.</b> ${ST.length} (tree, row) pairs, ${ST.filter(s => s.hits.length).length} of them with a hit: part 1 = ${ST.reduce((a, s) => a + s.hits.filter(h => h.axis).length, 0)}, part 2 = ${ST.reduce((a, s) => a + s.hits.length, 0)}, matching the puzzle's example. Each square was found once, from its diagonal with cx > ax.`, lines: [],
+    draw(ctx) { }
+  });
+  Anim('c2', { vb: '0 0 772 262', code: CODE, steps, ms: 1100 });
+})();
+
+// ---------------------------------------------------------------- anim 3: shifts and loads
+(function () {
+  const steps = [
+    { cap: "<b>A table row is 64 bytes.</b> 256 bits of bitmap plus slack, so that the loads below can start a few bytes in and still read 32 whole bytes.",
+      draw(ctx) {
+        ctx.state.bytes = ctx.cells(ctx.p, { x: 70, y: 30, n: 36, w: 17, h: 20, gap: 1, vals: Array.from({ length: 36 }, (_, i) => i < 35 ? i : '…'), cls: '', font: 8, label: 'RTq row' });
+        ctx.brace(ctx.p, 70, 70 + 32 * 18 - 1, 54, '32 bytes = 256 bits  (a ymm register)');
+        ctx.text(ctx.p, 742, 44, '64', 'lbl m', { 'text-anchor': 'end', 'font-size': 9 });
+      } },
+    { cap: "<b>A shift by s bits is two shifts.</b> s = 8·(s ≫ 3) + (s &amp; 7): whole bytes, then 0…7 bits. With ay = 11 that is 1 byte and 3 bits.",
+      draw(ctx) { ctx.text(ctx.g, 70, 100, 'ay = 11  =  8 × 1  +  3', 'note hot', { 'font-size': 14 }); ctx.text(ctx.g, 70, 120, 'byte part: 1       bit part: 3', 'note'); } },
+    { cap: "<b>The byte part is free.</b> An unaligned <code>vmovdqu</code> may start anywhere, so loading from row + 1 byte is the row shifted right by 8 bits. No instruction spent.",
+      draw(ctx) {
+        ctx.text(ctx.g, 70, 100, 'ay = 11  =  8 × 1  +  3', 'note', { 'font-size': 14 });
+        for (let i = 1; i < 33; i++) ctx.state.bytes.set(i, null, 'hot');
+        ctx.state.bytes.set(0, null, 'dim');
+        ctx.g.appendChild(ctx.el('rect', { x: 70 + 18 - 2, y: 27, width: 32 * 18 + 2, height: 26, fill: 'none', stroke: 'var(--acc)', 'stroke-width': 2, rx: 4 }));
+        ctx.text(ctx.g, 70 + 18, 78, 'vmovdqu ymm0, [row + 1]   →  row >> 8', 'note hot');
+      } },
+    { cap: "<b>The bit part is precomputed.</b> Each table is stored eight times: variant b holds every row shifted right by b bits, built once in the parse pass with <code>vpsrlq</code>/<code>vpsllq</code>/<code>vpor</code>. Pick variant 3.",
+      draw(ctx) {
+        ctx.state.bytes.cls('dim');
+        for (let b = 0; b < 8; b++) {
+          const y = 112 + b * 16, hot = b === 3;
+          ctx.p.appendChild(ctx.el('rect', { x: 70, y, width: 36 * 18 - 1, height: 13, rx: 2, fill: hot ? 'rgba(240,180,41,.25)' : 'var(--bg3)', stroke: hot ? 'var(--acc)' : 'var(--line)' }));
+          ctx.text(ctx.p, 62, y + 10, `variant ${b}`, hot ? 'note hot' : 'lbl m', { 'text-anchor': 'end', 'font-size': 9 });
+          ctx.text(ctx.p, 76, y + 10, `every row >> ${b}`, hot ? 'note hot' : 'lbl m', { 'font-size': 9 });
+          ctx.text(ctx.p, 300, y + 10, `base + ${b} × TBLSZ   (TBLSZ = 336 rows × 64 B)`, 'lbl m', { 'font-size': 9 });
+        }
+      } },
+    { cap: "<b>So RTq[row] ≫ ay is one load</b> from variant ay &amp; 7 at byte offset ay ≫ 3. The same trick serves RTp with s = H−1−ay. The stream pointers rsi and rdi are set up once per tree; the inner loop never shifts.",
+      draw(ctx) {
+        ctx.text(ctx.g, 70, 258, 'rsi = bt + (ay & 7) × TBLSZ + (ay >> 3) + (H−1+ay) × 64  − ax × 64', 'note hot');
+        ctx.text(ctx.g, 70, 276, 'rdi = dt + (s & 7) × TBLSZ + (s >> 3) + ay × 64  + ax × 64        s = H−1−ay', 'note hot');
+        ctx.text(ctx.g, 70, 296, 'rdx = rows + ay × 64;   all three advance 64 bytes per row:  [rsi + rcx], [rdi + rcx], [rdx + rcx]', 'note');
+      } },
+    { cap: "<b>Lock-step groups.</b> Trees on the same input row share ay, hence the rows[] stream and the shift variants. With K = 4 trees per iteration a row costs 1 + 2K = 9 loads instead of 3K = 12. The loop is bound by the two 256-bit loads per cycle the core can issue.",
+      draw(ctx) {
+        ctx.p.replaceChildren();
+        const X = 70, Y = 40;
+        ctx.text(ctx.p, X, Y - 10, 'per row cy, K = 4 trees of the same input row:', 'lbl b');
+        const rows = [['rows[cy]', 'shared', 'id'], ['RTq ≫ ay', 'per tree', 'msk'], ['RTp ≫ (H−1−ay)', 'per tree', 'msk'], ['hm[ax+1]', 'in a register', 'dim']];
+        rows.forEach(([n, k, cls], r) => {
+          ctx.text(ctx.p, X, Y + 14 + r * 30, n, 'lbl m', { 'font-size': 10 });
+          ctx.cells(ctx.p, { x: X + 130, y: Y + r * 30, n: r === 0 ? 1 : 4, w: r === 0 ? 4 * 70 + 6 : 70, h: 22, gap: 2, vals: r === 0 ? ['1 load'] : r === 3 ? ['ymm10', 'ymm11', 'ymm12', 'ymm13'] : ['load', 'load', 'load', 'load'], cls, font: 10 });
+          ctx.text(ctx.p, X + 130 + 4 * 72 + 10, Y + 14 + r * 30, k, 'note');
+        });
+        ['tree 0', 'tree 1', 'tree 2', 'tree 3'].forEach((t, i) => ctx.text(ctx.p, X + 130 + i * 72 + 35, Y + 4 * 30 + 6, t, 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 }));
+        ctx.text(ctx.p, X, Y + 160, '9 loads for 4 (tree, row) pairs = 2.25 per pair, 2 ANDs each, no shifts, no shuffles', 'note hot');
+        ctx.text(ctx.p, X, Y + 180, 'K = 2 when only two trees share a row, K = 1 otherwise; the K = 4 and K = 2 loops do 2 and 4 rows per iteration', 'note');
+      } },
+    { cap: "<b>One branch per eight results.</b> The eight X registers (4 trees × 2 rows, or 2 × 4, or 1 × 4) are OR-ed into one and tested with <code>vptest</code>. Only when that is non-zero does the hit path run: popcount of each register into part 2, and a <code>bt</code> at cx = ax + (cy − ay) for part 1.",
+      draw(ctx) {
+        ctx.p.replaceChildren();
+        const X = 70, Y = 50;
+        const xs = ctx.cells(ctx.p, { x: X, y: Y, n: 8, w: 56, h: 22, gap: 6, vals: ['X0', 'X1', 'X2', 'X3', 'X4', 'X5', 'X6', 'X7'], cls: 'res', font: 11 });
+        const o1 = ctx.cells(ctx.p, { x: X + 62, y: Y + 60, n: 4, w: 56, h: 22, gap: 68, vals: ['or', 'or', 'or', 'or'], cls: '', font: 11 });
+        xs.cells.forEach((c, i) => ctx.arrow(ctx.p, c.cx, Y + 24, o1.cells[i >> 1].cx + (i & 1 ? 8 : -8), Y + 58));
+        const o2 = ctx.cells(ctx.p, { x: X + 155, y: Y + 120, n: 1, w: 56, h: 22, vals: ['or'], font: 11 });
+        o1.cells.forEach(c => ctx.arrow(ctx.p, c.cx, Y + 84, o2.cells[0].cx + (c.cx < o2.cells[0].cx ? -8 : 8), Y + 118));
+        ctx.text(ctx.p, X + 230, Y + 135, 'vptest ymm14, ymm14 ;  jnz hit', 'note hot');
+        ctx.text(ctx.p, X + 230, Y + 153, 'usually zero: the loop continues with no further work', 'note');
+        ctx.text(ctx.p, X, Y + 200, 'hit path (rare, ~1.3% of pairs on the real input): vptest each X, popcnt ×4 → part 2, bt at ax + (cy−ay) → part 1', 'note');
+      } },
+  ];
+  Anim('c3', { vb: '0 0 772 310', steps, ms: 2600 });
+})();
+</script>
+</body>
+</html>
