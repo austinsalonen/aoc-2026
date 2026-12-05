@@ -1,0 +1,6 @@
+day     = 5
+input   = day05.in
+shared  = libday05.so
+python  = day05.py
+answer1 = 20946
+answer2 = 38466243

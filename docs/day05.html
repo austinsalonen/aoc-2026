@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 5: Rhythmic Factory, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a class="cur" href="day05.html">Day 5</a></nav>
+</div></header>
+<main>
+<h1>Day 5: Rhythmic Factory <small>every number a fancy microwave can display: a breadth-first closure over the 10 000 screen values, eight at a time. 41 µs.</small></h1>
+<p><span class="pill a">day05.S</span><span class="pill t">AVX2</span><span class="pill t">BMI1/2</span><span class="pill t">no libc</span><span class="pill">700 lines</span></p>
+
+<p class="lede">The microwave starts at 0 and has buttons like <code>[3]</code> (append a digit), <code>[*9]</code>, <code>[/3]</code> (rounded down), <code>[1->9]</code> (replace every digit 1 by 9), <code>[oct]</code> (reread the number in base 8) and <code>[bksp]</code>. Part 1 wants the sum of every distinct number reachable in at most three presses. Part 2 wants the sum of every number reachable at all, given that the screen holds four digits and a press that would overflow it does nothing.
+The Python reference enumerates button permutations for part 1 and iterates a set to a fixed point for part 2. The assembly version does a depth-3 enumeration for part 1 (there are only 819 sequences) and, for part 2, a breadth-first search over the 10 000 possible screen values in which every button is applied to eight queued values per instruction.</p>
+
+<h2>1. Part 1 is small: 9 + 81 + 729 sequences</h2>
+<p>With nine buttons there are 819 ways to press at most three of them, and most of them land on numbers already seen. The assembly simply runs the three nested loops with a scalar, full-width evaluator (a real <code>div</code>, digit loops for <code>[A->B]</code> and <code>[oct]</code>) and records each result once: numbers below 10 000 in a byte array, the handful above it in a short list. The whole part takes about 2 µs. The animation walks the puzzle's example, whose 22 distinct results sum to 4268.</p>
+<div id="a1"></div>
+
+<h2>2. Part 2: eight screen values per register</h2>
+<p>Part 2 is a reachability closure over a finite state space: the screen can show 0 to 9999, so there are at most 10 000 states, and a breadth-first search visits each once. The queue is an array of dwords and the visited set is one byte per value. Every block takes the next eight queued values into a <code>ymm</code> register and applies every button to all eight lanes with 32-bit vector arithmetic: <code>[A]</code> is two shifts and two adds, <code>[*A]</code> a <code>vpmulld</code>, <code>[/A]</code> a multiply by a precomputed reciprocal and a shift, <code>[oct]</code> three masked shifts and three 16-bit multiplies. Results above 9999 are clamped to 10 000 and replaced by 0, which is always already visited, so invalid lanes fall out of the pipeline without a branch.</p>
+<p>The eight results then go through the visited array one lane at a time: load the byte, store a 1, and shift the old byte's zero-ness into a mask with <code>adc</code>. A lane that duplicates an earlier lane of the same block reads the 1 that lane just stored, so duplicates are handled by store-to-load forwarding, not by code. The 72 lanes of a block yield about eight new values; a <code>tzcnt</code> walk over the mask bits appends exactly those to the queue.</p>
+<div id="a2"></div>
+
+<h2>3. Replacing a digit in eight numbers at once</h2>
+<p><code>[A->B]</code> is the one button that needs the decimal digits. The quotients x/10, x/100 and x/1000 are three <em>independent</em> 16-bit reciprocal multiplies (<code>vpmulhuw</code>, valid because every screen value is below 2<sup>14</sup>, so the high halves of the dword lanes stay zero), and digit i is q<sub>i</sub> − 10·q<sub>i+1</sub>. Nothing is recombined: the result is x plus, for every digit position where the digit equals A, the constant (B − A)·10<sup>i</sup>, which the parser precomputes per button. Leading zeros are not digits, so position i only counts when x ≥ 10<sup>i</sup>; that matters only for buttons like <code>[0->9]</code>.</p>
+<div id="a3"></div>
+
+<h2>What was slow</h2>
+<p>The first correct version took 141 µs, three and a half times longer than the final one, and almost none of the difference came from where it was expected. Measured on the same machine, same session, best of 1000 solves:</p>
+<table class="t">
+<tr><th>Version</th><th>Change</th><th class="num">µs</th></tr>
+<tr><td>1</td><td>First correct version: eight lanes stored as one 256-bit vector and reloaded as dwords; each lane appended to the queue with a tail that advanced by the carry flag.</td><td class="num">141</td></tr>
+<tr><td>2</td><td>Extract lanes with <code>vpextrd</code> instead. A 256-bit store does not forward to a dword load here, so every reload waited for the store to commit.</td><td class="num">74</td></tr>
+<tr><td>3</td><td>Theory: the per-lane queue store, whose address hangs off the previous lane's visited load, makes every later load wait (loads that have ever aliased a store wait for all older store addresses). Compress each button's new lanes with a <code>pdep</code>/<code>pext</code> permutation and <code>vpermd</code> instead, then defer all pushes to the block end and double-buffer so a block's stores follow the next block's loads. Correct in principle, almost nothing in practice.</td><td class="num">65</td></tr>
+<tr><td>4</td><td>Measured what duplicating each phase costs: a second <code>[A->B]</code> evaluation cost 95 cycles per block even though it is independent work. Nine chained ten-cycle <code>vpmulld</code>s made a chain longer than the reorder buffer could hide, so retirement stalled on it twice per block. Rewrote the digit arithmetic as the three parallel <code>vpmulhuw</code>s above; every chain is now about 20 cycles.</td><td class="num">55</td></tr>
+<tr><td>5</td><td>Simulated the exact BFS: a block's 72 lanes produce about eight new values, so the per-button compress was 200 instructions to move eight dwords. Replaced it with a <code>tzcnt</code>/<code>blsr</code> walk over the block's mask bits.</td><td class="num">43</td></tr>
+<tr><td>6</td><td>A quarter of all button-blocks have every lane above 9999 (<code>[*9]</code> on anything over 1111). <code>vptest</code> and skip the lanes.</td><td class="num">41</td></tr>
+<tr><td>7</td><td>Per-button bookkeeping: a handler pointer in each button record instead of a compare chain, running pointers instead of recomputed offsets.</td><td class="num">39</td></tr>
+</table>
+<p>The lesson of versions 3 and 4 is that the dependency chain that matters is not always the one you can see. The queue-tail chain was real but short; the arithmetic chain was long enough to fill the window, and nothing after it in program order could retire until it finished.</p>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>A finite state space.</strong> The Python computes the closure as repeated passes over a growing set; the assembly knows there are at most 10 000 states and visits each exactly once, with a byte array as the set and an array as the queue.</li>
+<li><strong>Eight states per instruction.</strong> Every button is vector arithmetic on eight lanes, including division (reciprocal multiply) and digit replacement (three independent reciprocals, then compare and add constants). Only the test-and-set against the visited array is scalar.</li>
+<li><strong>Branch on nothing you cannot predict.</strong> Invalid results become 0, a value that is always visited; new-ness is a carry bit shifted into a mask; the one data-dependent branch, "all eight lanes invalid", is taken a quarter of the time with a per-button pattern the predictor learns.</li>
+<li><strong>Short dependency chains.</strong> Every lane's work hangs off its button's vector result, so a 100-cycle chain stalled the whole machine. Independent multiplies and precomputed constants keep each chain near 20 cycles.</li>
+<li><strong>Move only what is new.</strong> Eight values per block are appended by walking set bits, not by compressing 72 lanes.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script>
+const LIMIT = 9999;
+// The puzzle's buttons, with the same semantics as day05.S and day05.py.
+function mkButtons(text) {
+  return text.split(/\s+/).filter(Boolean).map(b => {
+    const s = b.slice(1, -1);
+    if (s === 'oct') return { name: b, f: x => parseInt(x.toString(8), 10) };
+    if (s === 'bksp') return { name: b, f: x => Math.floor(x / 10) };
+    if (s[0] === '*') { const a = +s.slice(1); return { name: b, f: x => x * a }; }
+    if (s[0] === '/') { const a = +s.slice(1); return { name: b, f: x => Math.floor(x / a) }; }
+    if (s.includes('->')) {
+      const [a, c] = s.split('->').map(Number);
+      return { name: b, A: a, B: c, f: x => { if (x === 0) return a === 0 ? c : 0; let r = 0, m = 1; while (x > 0) { const d = x % 10; x = Math.floor(x / 10); r += (d === a ? c : d) * m; m *= 10; } return r; } };
+    }
+    const a = +s; return { name: b, f: x => x * 10 + a };
+  });
+}
+const EXAMPLE = '[9] [*9] [/2] [1->9] [oct] [bksp]';
+const BTNS = mkButtons(EXAMPLE);
+
+// ---------------------------------------------------------------- anim 1: three presses
+(function () {
+  const seen = new Set([0]); let frontier = [0]; const exps = [];
+  for (let d = 1; d <= 3; d++) { const next = []; for (const v of frontier) { const res = BTNS.map(b => { const r = b.f(v); const n = !seen.has(r); if (n) { seen.add(r); next.push(r); } return { b, r, n }; }); exps.push({ d, v, res }); } frontier = next; }
+  const total = [...seen].reduce((a, b) => a + b, 0);
+  console.assert(total === 4268 && seen.size === 22, 'example part 1', total, seen.size);
+  const X0 = 70, W = 26, G = 2, Y = d => 30 + d * 52;
+  function setup(ctx) {
+    ctx.state.n = [0, 0, 0, 0]; ctx.state.sum = 0;
+    for (let d = 0; d <= 3; d++) ctx.text(ctx.p, 8, Y(d) + 16, d === 0 ? 'start' : `${d} press${d > 1 ? 'es' : ''}`, 'lbl');
+    const r = ctx.cells(ctx.p, { x: X0, y: Y(0), n: 1, w: W + 8, h: 24, vals: ['0'], font: 12 }); r.set(0, null, 'res');
+    ctx.state.sumT = ctx.text(ctx.p, 760, 24, 'Σ distinct = 0', 'note hot', { 'text-anchor': 'end' });
+  }
+  const steps = [{ cap: `<b>The example microwave</b> <code>${EXAMPLE}</code>, screen at 0. Part 1 asks for every number reachable in at most three presses. 0 counts (no presses) and adds nothing.`, draw(ctx) {} }];
+  for (const e of exps) {
+    steps.push({
+      cap: `<b>From ${e.v} (${e.d === 1 ? 'first' : e.d === 2 ? 'second' : 'third'} press):</b> ` + e.res.map(x => `<code>${x.b.name}</code>→${x.r}${x.n ? '' : ' (seen)'}`).join(', ') + `. ${e.res.filter(x => x.n).length} new.`,
+      draw(ctx) {
+        const k = ctx.state.n[e.d]; const r = ctx.cells(ctx.p, { x: X0 + k * (W + G), y: Y(e.d), n: 6, w: W, h: 24, vals: e.res.map(x => x.r), font: 10 });
+        e.res.forEach((x, i) => { r.set(i, null, x.n ? 'res' : 'dim'); if (x.n) ctx.state.sum += x.r; });
+        ctx.state.n[e.d] += 6;
+        ctx.text(ctx.g, X0 + k * (W + G) + 3 * (W + G) - 1, Y(e.d) - 5, `from ${e.v}`, 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+        ctx.state.sumT.textContent = `Σ distinct = ${ctx.state.sum}`;
+      } });
+  }
+  steps.push({ cap: `<b>Done:</b> 1 + 6 + 36 + 216 = 259 sequences, 22 distinct numbers, sum <b>4268</b>. The real input has nine buttons (819 sequences); the assembly runs the three nested loops with a scalar evaluator and marks each result once in a byte array. About 2 µs.`,
+    draw(ctx) { ctx.text(ctx.g, 760, 44, '22 distinct of 259 sequences', 'note', { 'text-anchor': 'end' }); } });
+  Anim('a1', { vb: '0 0 770 222', setup, steps, ms: 2600 });
+})();
+
+// ---------------------------------------------------------------- anim 2: one queue block
+// Exact replica of the assembly's part 2: 8-lane blocks, lane 7 tested first, pushes in lane order.
+function simulate(btns, pick) {
+  const vis = new Uint8Array(10016); vis[0] = 1; const q = [0]; let head = 0, tail = 1, sum = 0, blocks = 0, trace = null;
+  while (head < tail) {
+    const n = Math.min(8, tail - head); const x = []; for (let i = 0; i < 8; i++) x.push(i < n ? q[head + i] : 0);
+    head += n; sum += x.reduce((a, b) => a + b, 0);
+    const per = btns.map(b => {
+      const raw = x.map(v => b.f(v)); const c = raw.map(v => v > LIMIT ? 0 : v); const skip = c.every(v => v === 0); const mask = Array(8).fill(false);
+      if (!skip) for (let i = 7; i >= 0; i--) { const v = c[i]; mask[i] = vis[v] === 0; if (mask[i]) vis[v] = 1; }
+      return { b, raw, c, skip, mask };
+    });
+    const pushed = []; for (const p of per) for (let i = 0; i < 8; i++) if (p.mask[i]) { q.push(p.c[i]); pushed.push(p.c[i]); }
+    if (blocks === pick) trace = { x, n, per, pushed, head: head - n, tail };
+    tail = q.length; blocks++;
+  }
+  return { sum, blocks, trace, values: tail };
+}
+(function () {
+  const full = simulate(BTNS, -1);
+  console.assert(full.sum === 35332647, 'example part 2', full.sum);
+  // the first block whose eight lanes are all real queue entries
+  let pick = 0; for (;; pick++) { const t = simulate(BTNS, pick).trace; if (t.n === 8) break; }
+  const T = simulate(BTNS, pick).trace;
+  const CODE = [
+    ".L2_block:",
+    "        mov     rax, r12",
+    "        sub     rax, rbx                  # values left in the queue",
+    "        cmp     rax, 8",
+    "        jb      .L2_partial               # rare: start and end only",
+    "        vmovdqu ymm12, [r14 + rbx*4]      # x: eight queued values",
+    "        add     rbx, 8",
+    "        vpaddd  ymm15, ymm15, ymm12       # lane sums",
+    ".L2_btn:",
+    "        jmp     qword ptr [rsi + B_H]     # this button's vector code",
+    "",
+    ".L2_mul:                                  # e.g. [*A]",
+    "        vpbroadcastd ymm1, [rsi + B_A]",
+    "        vpmulld ymm0, ymm12, ymm1",
+    "        jmp     .L2_scatter",
+    ".L2_div:                                  # [/A], [bksp]: (x*M) >> K",
+    "        vpbroadcastd ymm1, [rsi + B_M]",
+    "        vpmulld ymm0, ymm12, ymm1",
+    "        vmovd   xmm1, [rsi + B_K]",
+    "        vpsrld  ymm0, ymm0, xmm1",
+    "        jmp     .L2_scatter",
+    "",
+    ".L2_scatter:",
+    "        vpminud ymm0, ymm0, ymm13         # > 9999 -> 10000",
+    "        vpcmpeqd ymm1, ymm0, ymm13",
+    "        vpandn  ymm0, ymm1, ymm0          # -> 0: always visited",
+    "        xor     ecx, ecx                  # mask: bit i = lane i new",
+    "        vptest  ymm0, ymm0",
+    "        jz      .L2_mask                  # all lanes over 9999",
+    "        vmovdqa [r9], ymm0                # stage for the push",
+    "        vextracti128 xmm2, ymm0, 1",
+    "        .irp i, 7..0                      # unrolled, lane 7 first",
+    "        vpextrd eax, xmm0/xmm2, i",
+    "        movzx   edx, byte ptr [r13 + rax] # visited?",
+    "        mov     byte ptr [r13 + rax], 1",
+    "        cmp     edx, 1                    # CF = (old == 0)",
+    "        adc     ecx, ecx                  # shift it into the mask",
+    "        .endr",
+    ".L2_mask:",
+    "        mov     byte ptr [r10], cl        # one mask byte per button",
+    "        inc     r10",
+    "        add     r9, 32",
+    "        add     rsi, BT_STRIDE",
+    "        cmp     rsi, rbp",
+    "        jb      .L2_btn",
+    "        xor     r11d, STAGE_SWAP          # swap stage buffers",
+    "        call    .Lpush                    # ... the previous block's",
+    "        jmp     .L2_block",
+    "",
+    ".Lpush:                                   # walk the set mask bits",
+    "        mov     rax, [masks]              # 8 buttons x 8 lanes",
+    ".Lpush_bit:",
+    "        tzcnt   rcx, rax                  # lane 8k+i",
+    "        blsr    rax, rax",
+    "        mov     ecx, [stage + rcx*4]",
+    "        mov     [r14 + r12*4], ecx        # queue[tail] = value",
+    "        inc     r12",
+    "        test    rax, rax",
+    "        jnz     .Lpush_bit",
+  ];
+  const X0 = 90, W = 64, G = 4;
+  const row = (ctx, parent, y, label, vals, font = 12) => ctx.cells(parent, { x: X0, y, n: 8, w: W, h: 26, label, vals, font });
+  function setup(ctx) {
+    for (let i = 0; i < 8; i++) ctx.text(ctx.p, X0 + i * (W + G) + W / 2, 24, `lane ${i}`, 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+    const X = row(ctx, ctx.p, 32, 'x (ymm12)', T.x); X.cls('id');
+    ctx.state.Q = ctx.cells(ctx.p, { x: X0, y: 196, n: 8, w: W, h: 26, label: 'queue tail', vals: Array(8).fill(''), font: 12 }); ctx.state.Q.cls('dim');
+    ctx.state.qn = 0;
+    ctx.text(ctx.p, X0, 190, `queue[${T.tail}…]: appended after the block (double buffered)`, 'lbl');
+  }
+  const steps = [{ cap: `<b>Block ${pick + 1} of ${full.blocks}.</b> Eight values leave the queue (head ${T.head}, tail ${T.tail}) and land in the lanes of ymm12; their sum goes into the lane accumulator. Every button is now applied to all eight.`, lines: [1, 2, 3, 4, 5, 6, 7, 8], draw(ctx) {} }];
+  T.per.forEach((p, k) => {
+    const inv = p.raw.filter(v => v > LIMIT).length;
+    steps.push({
+      cap: `<b><code>${p.b.name}</code> on all lanes.</b> ${inv ? `${inv} result${inv > 1 ? 's' : ''} exceed 9999 (red): <code>vpminud</code> clamps to 10 000, the compare-and-andn makes them 0.` : 'Every result fits four digits.'}${p.skip ? ' All eight are invalid: <code>vptest</code> says skip the lanes, the mask byte is 0.' : ''}`,
+      lines: p.skip ? [23, 24, 25, 26, 27, 28] : (p.b.name[1] === '*' ? [12, 13, 14, 23, 24, 25, 26] : p.b.name[1] === '/' || p.b.name === '[bksp]' ? [16, 17, 18, 19, 20, 23, 24, 25, 26] : [10, 23, 24, 25, 26]),
+      draw(ctx) {
+        const C = row(ctx, ctx.g, 80, `${p.b.name}`, p.raw.map(v => v > LIMIT ? `${v}` : v), 11);
+        p.raw.forEach((v, i) => C.set(i, null, v > LIMIT ? 'bad' : ''));
+        ctx.text(ctx.g, X0, 128, p.skip ? 'vptest: all zero → skip' : `${inv} lane${inv === 1 ? '' : 's'} → 0`, inv ? 'note hot' : 'note');
+      } });
+    if (!p.skip) steps.push({
+      cap: `<b>Test-and-set, lane 7 first.</b> Each lane loads its visited byte, stores a 1, and <code>adc</code> shifts "was it 0" into the mask: ${p.mask.filter(Boolean).length} new. ${(() => { const d = p.c.findIndex((v, i) => v !== 0 && p.c.indexOf(v) !== i); return d >= 0 ? `Lane ${d} repeats lane ${p.c.lastIndexOf(p.c[d])}: it reads the 1 that lane just stored, so only one copy is new.` : p.c.includes(0) ? 'The zeroed lanes hit the visited byte of 0, set since the start.' : ''; })()}`,
+      lines: [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+      draw(ctx) {
+        const C = row(ctx, ctx.g, 80, `${p.b.name}`, p.c, 11);
+        p.c.forEach((v, i) => C.set(i, null, p.mask[i] ? 'res' : 'dim'));
+        const M = row(ctx, ctx.g, 120, 'new?', p.mask.map(m => m ? 1 : 0), 11);
+        p.mask.forEach((m, i) => M.set(i, null, m ? 'one' : 'zero'));
+        ctx.text(ctx.g, X0, 170, `mask byte ${k} = 0b${p.mask.map(m => m ? 1 : 0).reverse().join('')}`, 'note hot');
+      } });
+  });
+  steps.push({ cap: `<b>Push.</b> ${T.pushed.length} of the block's ${T.per.length * 8} lanes were new. <code>tzcnt</code>/<code>blsr</code> walk the mask bits, copy each new value from the staged vectors to the queue tail and advance it: ${T.pushed.join(', ')}. The block's pushes are issued after the <em>next</em> block's visited loads, so their late-resolving addresses never hold those loads up.`,
+    lines: [46, 47, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59],
+    draw(ctx) { T.pushed.forEach((v, i) => { if (i < 8) ctx.state.Q.set(i, v, 'res'); }); if (T.pushed.length > 8) ctx.text(ctx.g, X0 + 8 * (W + G) + 6, 213, `+${T.pushed.length - 8} more`, 'note'); } });
+  Anim('a2', { vb: '0 0 660 236', code: CODE, setup, steps, ms: 3000 });
+})();
+
+// ---------------------------------------------------------------- anim 3: [A->B] on eight lanes
+(function () {
+  const A = 1, B = 9;
+  const xs = [0, 9, 11, 101, 1110, 1111, 4321, 9999];
+  const q1 = xs.map(x => ((x * 52429) >>> 16) >>> 3), q2 = xs.map(x => ((x * 5243) >>> 16) >>> 3), q3 = xs.map(x => ((x * 8389) >>> 16) >>> 7);
+  const d0 = xs.map((x, i) => x - 10 * q1[i]), d1 = xs.map((x, i) => q1[i] - 10 * q2[i]), d2 = xs.map((x, i) => q2[i] - 10 * q3[i]), d3 = q3;
+  const D = [d0, d1, d2, d3];
+  const present = [xs.map(() => true), xs.map(x => x > 9), xs.map(x => x > 99), xs.map(x => x > 999)];
+  const hit = D.map((d, i) => d.map((v, l) => v === A && present[i][l]));
+  const delta = hit.map((h, i) => h.map(m => m ? (B - A) * 10 ** i : 0));
+  const res = xs.map((x, l) => x + delta.reduce((s, d) => s + d[l], 0));
+  const ref = mkButtons(`[${A}->${B}]`)[0].f;
+  xs.forEach((x, l) => console.assert(res[l] === ref(x), 'replace', x, res[l], ref(x)));
+  xs.forEach((x, l) => console.assert(q1[l] === Math.floor(x / 10) && q2[l] === Math.floor(x / 100) && q3[l] === Math.floor(x / 1000), 'reciprocals', x));
+  const CODE = [
+    ".L2_repl:                                 # [A->B]",
+    "        vpmulhuw ymm1, ymm12, [.Lc52429]  # (x*52429) >> 16",
+    "        vpsrlw  ymm1, ymm1, 3             # q1 = x / 10",
+    "        vpmulhuw ymm2, ymm12, [.Lc5243]",
+    "        vpsrlw  ymm2, ymm2, 3             # q2 = x / 100",
+    "        vpmulhuw ymm3, ymm12, [.Lc8389]",
+    "        vpsrlw  ymm3, ymm3, 7             # q3 = x / 1000 = d3",
+    "        vpmullw ymm4, ymm1, [.Lc10]",
+    "        vpsubw  ymm4, ymm12, ymm4         # d0 = x - 10 q1",
+    "        vpmullw ymm5, ymm2, [.Lc10]",
+    "        vpsubw  ymm5, ymm1, ymm5          # d1 = q1 - 10 q2",
+    "        vpmullw ymm6, ymm3, [.Lc10]",
+    "        vpsubw  ymm6, ymm2, ymm6          # d2 = q2 - 10 q3",
+    "        vpbroadcastd ymm7, [rsi + B_A]",
+    "        vpcmpeqd ymm4, ymm4, ymm7         # d_i == A",
+    "        vpcmpeqd ymm5, ymm5, ymm7",
+    "        vpcmpeqd ymm6, ymm6, ymm7",
+    "        vpcmpeqd ymm3, ymm3, ymm7",
+    "        vpcmpgtd ymm0, ymm12, [.Lc9]      # d1 is a digit iff x > 9",
+    "        vpand   ymm5, ymm5, ymm0",
+    "        vpcmpgtd ymm0, ymm12, [.Lc99]",
+    "        vpand   ymm6, ymm6, ymm0",
+    "        vpcmpgtd ymm0, ymm12, [.Lc999]",
+    "        vpand   ymm3, ymm3, ymm0",
+    "        vpbroadcastd ymm0, [rsi + B_D]    # (B-A) * 1",
+    "        vpand   ymm4, ymm4, ymm0",
+    "        vpbroadcastd ymm0, [rsi + B_D+4]  # (B-A) * 10",
+    "        vpand   ymm5, ymm5, ymm0",
+    "        vpbroadcastd ymm0, [rsi + B_D+8]  # (B-A) * 100",
+    "        vpand   ymm6, ymm6, ymm0",
+    "        vpbroadcastd ymm0, [rsi + B_D+12] # (B-A) * 1000",
+    "        vpand   ymm3, ymm3, ymm0",
+    "        vpaddd  ymm4, ymm4, ymm5",
+    "        vpaddd  ymm6, ymm6, ymm3",
+    "        vpaddd  ymm0, ymm4, ymm6",
+    "        vpaddd  ymm0, ymm0, ymm12         # x with digits replaced",
+    "        jmp     .L2_scatter",
+  ];
+  const X0 = 100, W = 60, G = 4, DY = 30;
+  const row = (ctx, parent, y, label, vals, font = 11) => ctx.cells(parent, { x: X0, y, n: 8, w: W, h: 24, label, vals, font });
+  function setup(ctx) {
+    for (let i = 0; i < 8; i++) ctx.text(ctx.p, X0 + i * (W + G) + W / 2, 22, `lane ${i}`, 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+    row(ctx, ctx.p, 30, 'x', xs).cls('id');
+  }
+  const steps = [
+    { cap: `<b><code>[${A}->${B}]</code> on eight lanes.</b> The values are chosen to show the corner cases: 0 (the digit 0, not replaced unless A = 0), 1110 (a trailing zero stays), 1111 (every digit), 9999 (nothing to do).`, lines: [1], draw(ctx) {} },
+    { cap: `<b>Three independent quotients.</b> <code>vpmulhuw</code> gives the high 16 bits of x·M; with M = 52429, 5243, 8389 and a further shift of 3, 3, 7 that is x/10, x/100, x/1000 exactly for every x &lt; 2<sup>14</sup>. The dword lanes' high halves are zero, so a 16-bit multiply is safe. Latency 6 cycles, all three in parallel.`, lines: [2, 3, 4, 5, 6, 7],
+      draw(ctx) { row(ctx, ctx.g, 30 + DY, 'q1 = x/10', q1).cls('msk'); row(ctx, ctx.g, 30 + 2 * DY, 'q2 = x/100', q2).cls('msk'); row(ctx, ctx.g, 30 + 3 * DY, 'q3 = x/1000', q3).cls('msk'); } },
+    { cap: `<b>Digits without division:</b> d<sub>i</sub> = q<sub>i</sub> − 10·q<sub>i+1</sub>, three more 16-bit multiplies and subtractions, again independent of each other. Leading zeros come out as 0 like any other digit.`, lines: [8, 9, 10, 11, 12, 13],
+      draw(ctx) { [3, 2, 1, 0].forEach((i, r) => row(ctx, ctx.g, 30 + (r + 1) * DY, `d${i}`, D[i]).cls('')); } },
+    { cap: `<b>Which digits equal A = ${A}?</b> <code>vpcmpeqd</code> per position, ANDed with "position exists": x &gt; 9 for d1, x &gt; 99 for d2, x &gt; 999 for d3. For A = 1 the AND changes nothing (a leading zero never equals 1); for the real input's <code>[0->9]</code> it is what keeps 0 from becoming 9999.`, lines: [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
+      draw(ctx) { [3, 2, 1, 0].forEach((i, r) => { const R = row(ctx, ctx.g, 30 + (r + 1) * DY, `d${i} == ${A}`, D[i]); D[i].forEach((v, l) => R.set(l, null, hit[i][l] ? 'hot' : present[i][l] ? 'dim' : 'zero')); }); } },
+    { cap: `<b>No recombination.</b> Each hit contributes the precomputed constant (B − A)·10<sup>i</sup> = ${B - A}, ${(B - A) * 10}, ${(B - A) * 100}, ${(B - A) * 1000}: a <code>vpand</code> with the compare mask. The parser computed these four dwords once per button.`, lines: [25, 26, 27, 28, 29, 30, 31, 32],
+      draw(ctx) { [3, 2, 1, 0].forEach((i, r) => { const R = row(ctx, ctx.g, 30 + (r + 1) * DY, `+${(B - A) * 10 ** i}?`, delta[i]); delta[i].forEach((v, l) => R.set(l, null, v ? 'res' : 'zero')); }); } },
+    { cap: `<b>Sum into x.</b> Three adds and the result is x with every ${A} turned into ${B}: ${res.join(', ')}. Longest chain from x to result: about 20 cycles. The first version chained nine <code>vpmulld</code>s instead (digit extraction by Horner, recombination by Horner) and spent 95 cycles per button on nothing but latency.`, lines: [33, 34, 35, 36],
+      draw(ctx) { const S = row(ctx, ctx.g, 30 + DY, 'Σ deltas', xs.map((x, l) => res[l] - x)); xs.forEach((x, l) => S.set(l, null, res[l] !== x ? 'res' : 'zero')); const R = row(ctx, ctx.g, 30 + 2 * DY, 'result', res, 12); xs.forEach((x, l) => R.set(l, null, res[l] !== x ? 'res' : 'dim')); ctx.text(ctx.g, X0, 30 + 3 * DY + 16, `then .L2_scatter: clamp above 9999, test-and-set, mask`, 'note'); } },
+  ];
+  Anim('a3', { vb: '0 0 640 190', code: CODE, setup, steps, ms: 3200 });
+})();
+</script>
+</body>
+</html>
