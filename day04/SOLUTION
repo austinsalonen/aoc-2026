@@ -1,0 +1,6 @@
+day     = 4
+input   = day04.in
+shared  = libday04.so
+python  = day04.py
+answer1 = 7973
+answer2 = 1919
