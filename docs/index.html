@@ -9,7 +9,7 @@
 <body>
 <header class="top"><div class="in">
   <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
-  <nav><a class="cur" href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day08.html">Day 8</a></nav>
+  <nav><a class="cur" href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day07.html">Day 7</a><a href="day08.html">Day 8</a></nav>
 </div></header>
 <main>
 <h1>Advent of Code 2026, under a millisecond <small>How the AVX2 assembly solutions work, one animation at a time.</small></h1>
@@ -22,6 +22,7 @@
   <a class="card" href="day03.html"><span class="n">DAY 3</span><h3>Foggy Forest</h3><p>Count squares of trees at any rotation by ANDing rows of 45°-rotated bitmaps: 256 candidate corners per instruction and no shifts in the inner loop.</p><span class="pill t">46.5 µs</span><span class="pill">Python 4.0 s</span></a>
   <a class="card" href="day04.html"><span class="n">DAY 4</span><h3>Perilous Pier</h3><p>The smallest period of a string with wildcards. Four barcodes per register, seven periods by qword shift-and-OR and a SWAR two-bits test; part 2 kills almost every candidate period with one 32-byte compare.</p><span class="pill t">14 µs</span><span class="pill">Python 6.0 ms</span></a>
   <a class="card" href="day05.html"><span class="n">DAY 5</span><h3>Rhythmic Factory</h3><p>Every number a fancy microwave can show: a breadth-first closure over the 10 000 screen values, eight per register, with digit replacement by parallel 16-bit reciprocals and a <code>tzcnt</code> walk to append only what is new.</p><span class="pill t">41 µs</span><span class="pill">Python 83 ms</span></a>
+  <a class="card" href="day07.html"><span class="n">DAY 7</span><h3>Lava Flows</h3><p>Where is X when its definition chain ends in names that are never placed? A union-find with offsets folds the 442 exact relations away; sparse Gaussian elimination over the 369 midpoint rows, steered by <code>tzcnt</code> walks of occupancy bitmaps, settles the rest in about 400 row operations.</p><span class="pill t">59 µs</span><span class="pill">Python 148 ms</span></a>
   <a class="card" href="day08.html"><span class="n">DAY 8</span><h3>Neutrino Pass</h3><p>Sixteen letters from position 10<sup>14</sup> of a string that is never built: each letter is traced back to the seed with a square-root hop per step, four letters per register, in exact double-precision arithmetic.</p><span class="pill t">0.5 µs</span><span class="pill">Python 60 µs</span></a>
 </div>
 
@@ -61,10 +62,11 @@
 <tr><td>3</td><td class="num">77.1 µs</td><td class="num">46.5 µs</td><td class="num">3984720 µs</td><td class="num">~86000×</td></tr>
 <tr><td>4 *</td><td class="num">27.5 µs</td><td class="num">14.0 µs</td><td class="num">5981 µs</td><td class="num">~430×</td></tr>
 <tr><td>5 †</td><td class="num">77.3 µs</td><td class="num">40.9 µs</td><td class="num">82568 µs</td><td class="num">~2000×</td></tr>
+<tr><td>7 ‡</td><td class="num">149.8 µs</td><td class="num">58.8 µs</td><td class="num">148184 µs</td><td class="num">~2500×</td></tr>
 <tr><td>8 ‡</td><td class="num">2.1 µs</td><td class="num">0.5 µs</td><td class="num">60.2 µs</td><td class="num">~120×</td></tr>
-<tr><td><strong>total</strong></td><td class="num">185.2 µs</td><td class="num"><strong>102.5 µs</strong></td><td class="num">4.1 s</td><td></td></tr>
+<tr><td><strong>total</strong></td><td class="num">335.0 µs</td><td class="num"><strong>161.3 µs</strong></td><td class="num">4.3 s</td><td></td></tr>
 </table>
-<p><small>* Day 4 was measured in a later session with the laptop in a slower power state (best of 3001 runs). Days 1 to 3 re-measured in that session came out about 1.5× slower than the figures above, so day 4 is probably nearer 10 µs under the original conditions.<br>† Day 5 was measured in a third session in which day 4 re-measured at 14.5 µs, so its figure is comparable with day 4's. The laptop's power state drifted during that session (the same binary measured anywhere from 39 to 76 µs); 40.9 µs is the harness's best of 201 at full speed.<br>‡ Day 8 was measured in a fourth session in which day 5 re-measured at 38.3 µs. Its solve is about 200 ns in a tight loop; the harness's 0.5 µs includes its two clock reads.</small></p>
+<p><small>* Day 4 was measured in a later session with the laptop in a slower power state (best of 3001 runs). Days 1 to 3 re-measured in that session came out about 1.5× slower than the figures above, so day 4 is probably nearer 10 µs under the original conditions.<br>† Day 5 was measured in a third session in which day 4 re-measured at 14.5 µs, so its figure is comparable with day 4's. The laptop's power state drifted during that session (the same binary measured anywhere from 39 to 76 µs); 40.9 µs is the harness's best of 201 at full speed.<br>‡ Days 7 and 8 were measured in a fourth session in which day 5 re-measured at 38.3 to 38.5 µs. Day 8's solve is about 200 ns in a tight loop; the harness's 0.5 µs includes its two clock reads. Day 7 measures 47 µs in a tight loop.</small></p>
 
 <h2>The machine</h2>
 <p>The assembly is written for the machine it is benchmarked on and uses whatever that machine offers; it is not meant to be portable beyond "x86-64 with AVX2, BMI1, BMI2 and POPCNT".</p>
@@ -78,7 +80,7 @@
 
 <h2>Recurring tricks</h2>
 <ul>
-<li><strong>Replace the algorithm, then vectorize.</strong> None of the days is a transliteration of the Python. Day 1 drops the sort, day 2 drops the walk, day 3 drops the pairwise search, day 4 drops the residue-class walk for a shift-and-OR, day 5 drops the permutation enumeration and set iteration for a breadth-first search over 10 000 states, day 8 drops the string for a closed-form hop from each letter to the one it was copied from. The SIMD comes after the math.</li>
+<li><strong>Replace the algorithm, then vectorize.</strong> None of the days is a transliteration of the Python. Day 1 drops the sort, day 2 drops the walk, day 3 drops the pairwise search, day 4 drops the residue-class walk for a shift-and-OR, day 5 drops the permutation enumeration and set iteration for a breadth-first search over 10 000 states, day 7 drops the SMT solver for a union-find plus a sparse elimination that only ever touches the entries that change, day 8 drops the string for a closed-form hop from each letter to the one it was copied from. The SIMD comes after the math.</li>
 <li><strong>Table lookups in registers.</strong> <code>vpshufb</code> is a 16-entry byte table applied to 32 bytes at once; it classifies letters in days 2 and 4 and could have replaced the multiplier constants of day 1.</li>
 <li><strong>Branch on rare events only.</strong> OR several results together and <code>vptest</code> once (day 3), saturate and check once at the end (day 1), or branch on the common event when it ends the work (day 4's first-compare rejection).</li>
 <li><strong>Pay for shifts at parse time.</strong> Day 3 stores eight pre-shifted copies of each table so the inner loop is loads and ANDs only.</li>
@@ -87,6 +89,7 @@
 <li><strong>Keep every dependency chain shorter than the window.</strong> Day 5's first digit-replacement chained nine ten-cycle multiplies; the work after it was independent but could not retire, and the whole solve ran at that chain's speed. Three parallel 16-bit reciprocals and precomputed constants cut it to 20 cycles and the solve by a fifth.</li>
 <li><strong>Know the store-forwarding rules.</strong> A 256-bit store does not forward to dword reloads on this core: day 5 lost 50 µs to that before switching to <code>vpextrd</code>. A 32-byte store does forward to a 32-byte reload, which the staging buffers rely on.</li>
 <li><strong>Doubles are exact 53-bit integers.</strong> AVX2 has no 64-bit integer multiply, square root or blend, but it has all three for doubles. Day 8's positions, squares and triangular numbers all stay below 2<sup>53</sup>, so the whole kernel runs in <code>vmulpd</code>/<code>vsqrtpd</code>/<code>vroundpd</code> with a short proof that the one floor cannot round wrong.</li>
+<li><strong>Some one-line instructions are microcode.</strong> <code>bt</code>, <code>btc</code> and <code>btr</code> with a memory operand and a register bit offset cost about ten µops each; loading the word, testing the register and storing it back is a third of the cost. Day 7's elimination spent a quarter of its time there.</li>
 <li><strong>Measure marginal cost by duplicating work.</strong> Without <code>perf</code>, running one phase twice with the same trajectory and timing the difference found day 5's real bottleneck after two plausible theories had not.</li>
 </ul>
 

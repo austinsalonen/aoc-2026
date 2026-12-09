@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 7: Lava Flows, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a class="cur" href="day07.html">Day 7</a><a href="day08.html">Day 8</a></nav>
+</div></header>
+<main>
+<h1>Day 7: Lava Flows <small>where is X, when the lines that define it never bottom out? Union-find with offsets, then sparse Gaussian elimination over the midpoints. 59 µs.</small></h1>
+<p><span class="pill a">day07.S</span><span class="pill t">AVX2</span><span class="pill t">BMI1/2</span><span class="pill t">FMA</span><span class="pill t">no libc</span><span class="pill">1000 lines</span></p>
+
+<p class="lede">The input is 811 lines of three kinds: <code>A is at 10606,13707</code>, <code>B is +17,-161 from A</code> and <code>Z is between X and Y</code> (the midpoint). Part 1 asks where <code>SHOVEL</code> is; part 2 where <code>X</code> is. Part 1 is a tree walk. Part 2 is the trap: X's chain of definitions ends in names that are never placed anywhere, and most of the file is decoys, so following definitions gets nowhere. But every line is a pair of linear equations, and the decoys share enough unknowns that the whole set still pins X down. The Python reference hands all 811 lines to z3 (150 ms). The assembly folds the exact relations away with a union-find, then runs a sparse Gaussian elimination over the 369 midpoint equations in about 400 row operations.</p>
+
+<h2>1. Part 1 is a tree: follow the definitions</h2>
+<p>SHOVEL depends on 158 of the 920 names mentioned in the file. The other lines are irrelevant: some define names twice (always consistently), 307 names are referred to but never defined at all. A memoised recursion from SHOVEL never looks at any of that. The animation walks the puzzle's example.</p>
+<div id="a1"></div>
+
+<h2>2. "at" and "from" are exact: union-find with offsets</h2>
+<p>An <code>at</code> or <code>from</code> line fixes the vector between two names exactly. The assembly keeps every name in a union-find whose members carry their offset from the class representative, with an invented 2049th name, the origin, that <code>at</code> lines point to. After one pass over the file all 442 such lines are consumed: each name is "representative + (dx, dy)", and a class that contains the origin is simply known. This is also where most of the decoy structure dissolves: two names given the same offset from the same never-placed base are the same point, and the union-find says so without anyone having to notice.</p>
+<p>The parse itself is the AVX2 part of the day. A name is one 8-byte load classified as capital letters with <code>vpsubb</code>/<code>vpminub</code>/<code>vpcmpeqb</code>, its length a <code>tzcnt</code> of the inverted mask, and the name itself a <code>bzhi</code> of the same qword, which is also its hash-table key. A number is the same load classified as digits, shifted left so the bytes after the digits fall off and zero bytes come in as leading zeros, then folded by three multiply-and-shift steps (pairs, quads, halves) into a value. There are no loops over characters.</p>
+<div id="a2"></div>
+
+<h2>3. "between" needs algebra: eliminate</h2>
+<p>A midpoint line relates three classes: 2·rep(C) − rep(A) − rep(B) = (known offsets). Propagation can fire such an equation when two of the three are known, but the input has structures where nothing is ever two-thirds known: the simplest is a triangle whose three midpoints are given. No single equation yields a vertex, yet together the three fix all of them. That is Gaussian elimination, and it is what z3 does for the Python version.</p>
+<p>The assembly's matrix has one row per midpoint line over the class representatives (478 columns for this input, plus two right-hand sides for x and y). A row is an array of doubles indexed by column together with a 1024-bit occupancy map, and every column has the map of rows that hold it. Only occupied entries are ever read, so the matrix itself is never cleared between solves; only the maps are. Elimination then walks the columns in order: the first row holding column v is the pivot, every other row holding v subtracts k = row[v]/pivot[v] times the pivot over the pivot's occupied columns (a <code>tzcnt</code> walk of its map, one scalar FMA each, then a bit fix-up if an entry appeared or cancelled), and the pivot row is retired from the column maps. The targets' columns are the only ones never eliminated, so at the end any surviving row that holds one reads <em>coef · rep = rhs</em>. With two distinct targets the second's column is eliminated last and its pivot row, by then an equation in the two targets only, is kept to back-substitute. In this input a column is never held by more than five live rows and no row grows past 15 entries.</p>
+<div id="a3"></div>
+
+<h2>What was slow</h2>
+<p>Same machine, same session, best of 3000 solves of both parts in a tight loop (the harness's best-of-201 figure for the final version is 59 µs; the first version measured 432 µs there, in a slower power state):</p>
+<table class="t">
+<tr><th>Version</th><th>Change</th><th class="num">µs</th></tr>
+<tr><td>1</td><td>First correct version: dense rows of 480 doubles, zeroed per target, each row operation one <code>vfnmadd231pd</code> sweep of the whole row, then a sweep of compares to rebuild the row's occupancy map. Matrix built and eliminated once per target.</td><td class="num">195</td></tr>
+<tr><td>2</td><td>Only the pivot's occupied columns change, so walk its map and do one scalar FMA per entry; drop the matrix zeroing by treating an unoccupied entry as 0 on read. The dense sweep was 120 vector operations to change a dozen numbers.</td><td class="num">103</td></tr>
+<tr><td>3</td><td>One matrix and one elimination for both targets: skip both target columns, eliminate the second one last and keep its pivot row for back-substitution. And the <code>bt</code>/<code>btc</code>/<code>btr</code> instructions with a memory operand and a register bit offset are microcoded (about ten µops each); load the word, test the register, store.</td><td class="num">47</td></tr>
+</table>
+<p>The remaining 47 µs split roughly as 18 for parsing and the union-find, 15 for numbering the columns and filling the rows, 14 for the elimination. The parse is latency-bound: each name or number is a 25-cycle chain of load, compare, <code>tzcnt</code>, multiply and table probe, and a line has three or four of them.</p>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>Two solvers, each for what it is good at.</strong> Exact offsets are a union-find problem: 442 lines disappear in one linear pass with path compression. Only the 369 midpoint equations become a matrix, and that matrix is tiny.</li>
+<li><strong>Sparse means sparse.</strong> Rows hold three entries at the start and at most 15 ever; a column is in at most five live rows. The occupancy maps make "which rows hold v" and "which columns does the pivot touch" into <code>tzcnt</code>/<code>blsr</code> walks, so the elimination does work proportional to the entries that actually change: about 400 row operations of a dozen entries.</li>
+<li><strong>Never initialise what you will not read.</strong> The matrix is addressed by column but validated by bitmap, so no memset; the two 60 KB bitmaps are the only state cleared per solve.</li>
+<li><strong>The slot is the id.</strong> Names are interned into a 2048-slot table keyed by their own bytes, and the slot index indexes every other per-name table: no id allocation, no second lookup.</li>
+<li><strong>Parse without character loops.</strong> One 8-byte load per token, a vector compare to classify it, <code>tzcnt</code> for its length, <code>bzhi</code> or three multiplies to turn it into a value.</li>
+<li><strong>Doubles are fine here.</strong> Coefficients are small rationals with power-of-two and small denominators; an entry below 10<sup>−9</sup> is a cancelled one, and the answer must land within 10<sup>−3</sup> of an integer or the solve reports an error. Three decoy names in the input are genuinely at half-integer positions and are reported as such.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script>
+// ---------------------------------------------------------------- anim 1: the example, forward
+(function () {
+  const LINES = [
+    'A is at 10606,13707', 'B is +17,-161 from A', 'C is -91,+60 from D', 'E is at 10379,13888',
+    'G is +0,-0 from H', 'SHOVEL is between F and C', 'F is at 9960,13817', 'D is between E and B'];
+  const rules = {};
+  for (const l of LINES) {
+    const p = l.split(' ');
+    if (p[2] === 'at') rules[p[0]] = { k: 'at', p: p[3].split(',').map(Number) };
+    else if (p[2] === 'between') rules[p[0]] = { k: 'between', a: p[3], b: p[5] };
+    else rules[p[0]] = { k: 'from', d: p[2].split(',').map(Number), src: p[4] };
+  }
+  const memo = {};
+  function pos(n) {
+    if (memo[n]) return memo[n];
+    const r = rules[n];
+    if (r.k === 'at') return memo[n] = r.p;
+    if (r.k === 'from') { const s = pos(r.src); return memo[n] = [s[0] + r.d[0], s[1] + r.d[1]]; }
+    const a = pos(r.a), b = pos(r.b); return memo[n] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  }
+  console.assert(pos('SHOVEL').join() === '10185,13797', 'example part 1');
+  const fmt = p => `${p[0]},${p[1]}`;
+  const LY = i => 30 + i * 24;
+  function setup(ctx) {
+    ctx.state.t = LINES.map((l, i) => ctx.text(ctx.p, 14, LY(i), l, 'lbl m', { 'font-size': 12 }));
+    ctx.text(ctx.p, 380, 20, 'resolved', 'lbl b');
+    ctx.state.known = ctx.cells(ctx.p, { x: 380, y: 30, n: 1, w: 150, h: 20, vals: [''], font: 11 });
+    ctx.state.known.g.setAttribute('class', 'cells hide');
+    ctx.state.rows = 0; ctx.state.res = {};
+  }
+  const hot = (ctx, names, cls) => ctx.state.t.forEach((t, i) => { const n = LINES[i].split(' ')[0]; t.style.fill = names.includes(n) ? (cls === 'hot' ? 'var(--acc)' : cls === 'res' ? 'var(--acc2)' : 'var(--fg3)') : ''; t.style.fontWeight = names.includes(n) && cls !== 'dim' ? '700' : ''; });
+  function known(ctx, n) {
+    const i = ctx.state.rows++;
+    const c = ctx.cells(ctx.p, { x: 380, y: 30 + i * 24, n: 2, w: 60, h: 20, vals: [n, fmt(pos(n))], font: 11, gap: 4 });
+    c.cells[1].rect.setAttribute('width', 110); c.cells[1].text.setAttribute('x', 380 + 64 + 55);
+    c.set(0, null, 'id'); c.set(1, null, 'res');
+  }
+  const steps = [
+    { cap: '<b>The example.</b> Eight lines; the one that matters is <code>SHOVEL is between F and C</code>. F is placed directly, C is not.', draw(ctx) { hot(ctx, ['SHOVEL'], 'hot'); known(ctx, 'F'); } },
+    { cap: '<b>C is −91,+60 from D</b>, and D is not placed either.', draw(ctx) { hot(ctx, ['C'], 'hot'); } },
+    { cap: '<b>D is between E and B.</b> E is at 10379,13888. B is not placed.', draw(ctx) { hot(ctx, ['D'], 'hot'); known(ctx, 'E'); } },
+    { cap: '<b>B is +17,−161 from A</b>, and A is placed: B = 10623,13546. The recursion bottoms out.', draw(ctx) { hot(ctx, ['B', 'A'], 'hot'); known(ctx, 'A'); known(ctx, 'B'); } },
+    { cap: '<b>Unwind:</b> D is halfway between E and B, 10501,13717.', draw(ctx) { hot(ctx, ['D'], 'res'); known(ctx, 'D'); } },
+    { cap: '<b>C</b> = D + (−91, +60) = 10410,13777.', draw(ctx) { hot(ctx, ['C'], 'res'); known(ctx, 'C'); } },
+    { cap: '<b>SHOVEL</b> = midpoint of F and C = <b>10185,13797</b>. Each name is resolved once and memoised.', draw(ctx) { hot(ctx, ['SHOVEL'], 'res'); known(ctx, 'SHOVEL'); } },
+    { cap: '<b>Never touched:</b> <code>G is +0,-0 from H</code>. H is not defined anywhere, so evaluating the whole file eagerly would fail; the real input has 307 such names. Following definitions from the target avoids them. In the assembly this part falls out of the general machinery below: SHOVEL\'s class is not grounded by the union-find alone, but the elimination recovers it like any other target.', draw(ctx) { hot(ctx, ['G'], 'dim'); } },
+  ];
+  Anim('a1', { vb: '0 0 560 232', setup, steps, ms: 2600 });
+})();
+
+// ---------------------------------------------------------------- anim 2: union-find with offsets
+(function () {
+  const LINES = ['A is at 100,200', 'B is +10,+5 from A', 'C is -4,+8 from D', 'E is -4,+8 from D', 'D is +20,-3 from B'];
+  // replica of the assembly's union-find: parent + offset from parent, path compression
+  const parent = {}, off = {};
+  const node = n => { if (!(n in parent)) { parent[n] = n; off[n] = [0, 0]; } };
+  function find(n) {
+    node(n); const path = []; let r = n;
+    while (parent[r] !== r) { path.push(r); r = parent[r]; }
+    let ox = 0, oy = 0;
+    for (const p of path.reverse()) { ox += off[p][0]; oy += off[p][1]; off[p] = [ox, oy]; parent[p] = r; }
+    return r;
+  }
+  const O = n => { const r = find(n); return r === n ? [0, 0] : off[n]; };
+  function union(a, b, d) {           // pos(b) = pos(a) + d
+    const ra = find(a), oa = O(a), rb = find(b), ob = O(b);
+    if (ra === rb) return { same: true, ok: ob[0] - oa[0] === d[0] && ob[1] - oa[1] === d[1] };
+    parent[rb] = ra; off[rb] = [oa[0] + d[0] - ob[0], oa[1] + d[1] - ob[1]]; return { same: false };
+  }
+  const ORIGIN = 'origin';
+  const names = ['A', 'B', 'C', 'D', 'E'];
+  node(ORIGIN); names.forEach(node);
+  const snaps = [];
+  for (const l of LINES) {
+    const p = l.split(' ');
+    if (p[2] === 'at') union(ORIGIN, p[0], p[3].split(',').map(Number));
+    else union(p[4], p[0], p[2].split(',').map(Number));
+    const classes = {};
+    for (const n of [ORIGIN, ...names]) { const r = find(n); (classes[r] = classes[r] || []).push([n, O(n)]); }
+    snaps.push(Object.values(classes));
+  }
+  const last = snaps[snaps.length - 1];
+  console.assert(last.length === 1 && last[0].find(m => m[0] === 'C')[1].join() === last[0].find(m => m[0] === 'E')[1].join(), 'C and E coincide');
+  const CODE = [
+    ".Lfind:                         # eax = rep of edi, (ecx, edx) = its offset",
+    "        mov     eax, edi",
+    "        xor     ecx, ecx",
+    "        xor     edx, edx",
+    ".Lfind_up:",
+    "        mov     r8d, [r15 + PARENT + rax*4]",
+    "        cmp     r8d, eax",
+    "        je      .Lfind_root",
+    "        add     ecx, [r15 + OFFX + rax*4]",
+    "        add     edx, [r15 + OFFY + rax*4]",
+    "        mov     eax, r8d",
+    "        jmp     .Lfind_up",
+    ".Lfind_root:                    # second walk: re-parent to the root",
+    "        ...",
+    "",
+    ".Lunion:                        # pos(esi) = pos(edi) + (F_DX, F_DY)",
+    "        call    .Lfind          # a",
+    "        mov     [rbp + F_RA], eax",
+    "        mov     [rbp + F_OAX], ecx",
+    "        mov     [rbp + F_OAY], edx",
+    "        mov     edi, [rbp + F_B]",
+    "        call    .Lfind          # b",
+    "        cmp     eax, [rbp + F_RA]",
+    "        je      .Lunion_same    # already one class: check d",
+    "        mov     [r15 + PARENT + rax*4], esi   # rep(b) under rep(a)",
+    "        mov     r8d, [rbp + F_OAX]",
+    "        add     r8d, [rbp + F_DX]",
+    "        sub     r8d, ecx                      # oa + d - ob",
+    "        mov     [r15 + OFFX + rax*4], r8d",
+    "        ...",
+    "        ret",
+  ];
+  const fmt = o => `${o[0] >= 0 ? '+' : ''}${o[0]},${o[1] >= 0 ? '+' : ''}${o[1]}`;
+  function drawClasses(ctx, classes) {
+    let x = 20;
+    for (const cls of classes) {
+      const grounded = cls.some(m => m[0] === ORIGIN);
+      const w = 92, h = 22;
+      ctx.text(ctx.g, x + w / 2, 58, grounded ? 'grounded' : 'floating', grounded ? 'note hot' : 'note', { 'text-anchor': 'middle' });
+      cls.forEach((m, i) => {
+        const c = ctx.cells(ctx.g, { x, y: 66 + i * (h + 3), n: 1, w, h, vals: [m[0] === ORIGIN ? 'origin' : `${m[0]}  ${fmt(m[1])}`], font: 11 });
+        c.set(0, null, m[0] === ORIGIN ? 'msk' : grounded ? 'res' : 'id');
+      });
+      x += w + 18;
+    }
+  }
+  function setup(ctx) {
+    ctx.state.t = LINES.map((l, i) => ctx.text(ctx.p, 20, 22 + i * 0, '', 'lbl m'));
+    ctx.state.t.forEach(t => t.remove());
+  }
+  const steps = LINES.map((l, i) => ({
+    cap: [
+      '<b><code>A is at 100,200</code>:</b> the origin is a name too. A joins its class with offset (+100, +200). Every class is a representative plus offsets; this one is grounded.',
+      '<b><code>B is +10,+5 from A</code>:</b> find(A), find(B), link B\'s class under A\'s with offset oa + d − ob = (+110, +205).',
+      '<b><code>C is -4,+8 from D</code>:</b> D is not placed anywhere in the file. C and D still form a class, floating, with C = D + (−4, +8).',
+      '<b><code>E is -4,+8 from D</code>:</b> same offset from the same base. E lands in D\'s class at the same offset as C: C and E are the same point, and nobody had to notice. This is the real input\'s <code>DNNBJ</code>/<code>SPWH</code> trick.',
+      '<b><code>D is +20,-3 from B</code>:</b> the floating class is linked under the grounded one. Path compression rewrites every member as an offset from the root: C = E = origin + (126, 210). One pass, 442 real-input lines gone.',
+    ][i],
+    lines: i === 0 ? [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29] : i === 4 ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] : [16, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+    draw(ctx) {
+      ctx.text(ctx.g, 20, 24, LINES.slice(0, i + 1).join('    ·    '), 'lbl m', { 'font-size': 11 });
+      const t = ctx.text(ctx.g, 20, 42, l, 'lbl m b', { 'font-size': 12 }); t.style.fill = 'var(--acc)';
+      drawClasses(ctx, snaps[i]);
+    }
+  }));
+  Anim('a2', { vb: '0 0 560 190', code: CODE, setup, steps, ms: 3200 });
+})();
+
+// ---------------------------------------------------------------- anim 3: elimination on a midpoint triangle
+(function () {
+  // A triangle whose three midpoints are known: P between A and B, Q between B and C, R between C and A.
+  const A = [10, 20], B = [30, 40], C = [50, 0];
+  const mid = (u, v) => [(u[0] + v[0]) / 2, (u[1] + v[1]) / 2];
+  const P = mid(A, B), Q = mid(B, C), R = mid(C, A);
+  // rows over the columns A, B, C (+ rhs x, y): 2P - A - B = 0 with P grounded -> -A - B = -2P
+  const cols = ['A', 'B', 'C'];
+  let rows = [
+    { c: { A: -1, B: -1 }, r: [-2 * P[0], -2 * P[1]], name: 'P between A and B' },
+    { c: { B: -1, C: -1 }, r: [-2 * Q[0], -2 * Q[1]], name: 'Q between B and C' },
+    { c: { C: -1, A: -1 }, r: [-2 * R[0], -2 * R[1]], name: 'R between C and A' },
+  ];
+  const live = [true, true, true];
+  const clone = () => rows.map(r => ({ c: { ...r.c }, r: [...r.r], name: r.name }));
+  const frames = [{ rows: clone(), live: [...live], pivot: -1, v: null }];
+  function elim(v) {
+    const have = rows.map((r, i) => live[i] && r.c[v] ? i : -1).filter(i => i >= 0);
+    const p = have[0];
+    for (const i of have.slice(1)) {
+      const k = rows[i].c[v] / rows[p].c[v];
+      for (const [cc, vv] of Object.entries(rows[p].c)) { rows[i].c[cc] = (rows[i].c[cc] || 0) - k * vv; if (Math.abs(rows[i].c[cc]) < 1e-9) delete rows[i].c[cc]; }
+      rows[i].r = [rows[i].r[0] - k * rows[p].r[0], rows[i].r[1] - k * rows[p].r[1]];
+      frames.push({ rows: clone(), live: [...live], pivot: p, v, i, k });
+    }
+    live[p] = false;
+    frames.push({ rows: clone(), live: [...live], pivot: p, v, retired: true });
+  }
+  elim('A'); elim('B');
+  const fin = rows.find((r, i) => live[i] && r.c.C);
+  const Cx = fin.r[0] / fin.c.C, Cy = fin.r[1] / fin.c.C;
+  console.assert(Cx === C[0] && Cy === C[1], 'triangle', Cx, Cy);
+  const CODE = [
+    ".Lreduce:                       # column v = r13d",
+    "        snapshot colbits[v] -> F_SNAP   # the rows holding v",
+    "        tzcnt   rbx, first word         # pivot p: the first of them",
+    ".Lreduce_bit:                   # every other row i holding v",
+    "        tzcnt   r11, rax",
+    "        blsr    rax, rax",
+    "        call    .Lrowop         # k = row_i[v] / row_p[v] -> xmm15; rhs -= k*rhs_p",
+    ".Lreduce_q:                     # walk the pivot's occupied columns",
+    "        mov     r9, [rowbits_p + r10*8]",
+    ".Lreduce_col:",
+    "        tzcnt   rsi, r9",
+    "        blsr    r9, r9",
+    "        cmp     esi, r13d       # v itself is zeroed exactly afterwards",
+    "        je      .Lreduce_col",
+    "        call    .Lupdate",
+    "        jmp     .Lreduce_col",
+    "",
+    ".Lupdate:                       # row_i[c] -= k * row_p[c]",
+    "        vmovsd  xmm0, [row_p + rsi*8]",
+    "        mov     rdx, [rowbits_i + (rsi>>6)*8]",
+    "        vxorpd  xmm1, xmm1, xmm1",
+    "        bt      rdx, rsi        # does row i hold c?",
+    "        jnc     1f              # no: its entry reads as 0",
+    "        vmovsd  xmm1, [row_i + rsi*8]",
+    "1:      vfnmadd231sd xmm1, xmm15, xmm0",
+    "        vmovsd  [row_i + rsi*8], xmm1",
+    "        jmp     .Lsync          # fix the two bitmaps if it appeared or cancelled",
+    "",
+    ".Lretire:                       # pivot p leaves the live set",
+    "        for c in rowbits_p: btr colbits[c], p",
+    "        rowbits_p = 0",
+  ];
+  const X0 = 150, W = 54, G = 4, Y0 = 44, DY = 30;
+  const f = x => Number.isInteger(x) ? String(x) : x.toFixed(2).replace(/\.?0+$/, '');
+  function drawFrame(ctx, fr, hl) {
+    for (let j = 0; j < 3; j++) ctx.text(ctx.g, X0 + j * (W + G) + W / 2, Y0 - 8, 'rep ' + cols[j], 'lbl m', { 'text-anchor': 'middle', 'font-size': 10 });
+    ctx.text(ctx.g, X0 + 3 * (W + G) + W / 2 + 8, Y0 - 8, 'rhs x', 'lbl m', { 'text-anchor': 'middle', 'font-size': 10 });
+    ctx.text(ctx.g, X0 + 4 * (W + G) + W / 2 + 8, Y0 - 8, 'rhs y', 'lbl m', { 'text-anchor': 'middle', 'font-size': 10 });
+    ctx.text(ctx.g, X0 + 5 * (W + G) + 18, Y0 - 8, 'map', 'lbl m', { 'font-size': 10 });
+    fr.rows.forEach((r, i) => {
+      const y = Y0 + i * DY;
+      const t = ctx.text(ctx.g, 8, y + 15, r.name, 'lbl m', { 'font-size': 10 });
+      const vals = cols.map(c => r.c[c] == null ? '' : f(r.c[c]));
+      const cells = ctx.cells(ctx.g, { x: X0, y, n: 3, w: W, h: 22, vals, font: 11 });
+      const rhs = ctx.cells(ctx.g, { x: X0 + 3 * (W + G) + 8, y, n: 2, w: W, h: 22, vals: [f(r.r[0]), f(r.r[1])], font: 11 });
+      const bits = ctx.cells(ctx.g, { x: X0 + 5 * (W + G) + 16, y, n: 3, w: 14, h: 22, gap: 1, vals: cols.map(c => r.c[c] == null ? 0 : 1), font: 9 });
+      cols.forEach((c, j) => bits.set(j, null, r.c[c] == null ? 'zero' : 'one'));
+      if (!fr.live[i]) { cells.cls('dim'); rhs.cls('dim'); bits.cls('dim'); t.style.fill = 'var(--fg3)'; }
+      else {
+        cols.forEach((c, j) => cells.set(j, null, r.c[c] == null ? 'dim' : c === fr.v && hl ? 'hot' : ''));
+        if (hl && i === fr.pivot) { t.style.fill = 'var(--acc)'; }
+        if (hl && i === fr.i) cols.forEach((c, j) => { if (r.c[c] != null) cells.set(j, null, 'res'); });
+      }
+    });
+  }
+  const steps = [
+    { cap: `<b>Three midpoints of a triangle.</b> P = (${P}), Q = (${Q}), R = (${R}) are placed; A, B, C are not. Each line is a row −rep(A) − rep(B) = −2P over the columns A, B, C with the known midpoint on the right. Every column is in exactly two rows, so no row is ever two-thirds known: propagation is stuck. The target is C.`, lines: [1], draw(ctx) { drawFrame(ctx, frames[0], false); } },
+    { cap: '<b>Column A.</b> The rows holding A are the first and third (column map: rows 1 and 3). The first is the pivot; k = (−1)/(−1) = 1, so row 3 −= row 1 over the pivot\'s columns A and B: A cancels (zeroed exactly), B appears with +1. Both bitmaps are fixed up as entries appear or vanish.', lines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27], draw(ctx) { drawFrame(ctx, frames[1], true); } },
+    { cap: '<b>Retire the pivot.</b> Row 1 is removed from the maps of A and B. It still says −A − B = −2P, which would give A once B is known, but nothing else needs it: with A eliminated from every other row, the remaining rows\' solutions project onto the remaining columns exactly.', lines: [29, 30, 31], draw(ctx) { drawFrame(ctx, frames[2], true); } },
+    { cap: '<b>Column B.</b> Rows 2 and 3 hold it. Row 2 pivots; k = 1/(−1) = −1, so row 3 += row 2: B cancels, C becomes −2, the right-hand side becomes −2R + 2P − 2Q.', lines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27], draw(ctx) { drawFrame(ctx, frames[3], true); } },
+    { cap: `<b>Done.</b> Row 2 retires. Column C is the target and is never eliminated; the surviving row reads −2·rep(C) = ${f(fin.r[0])}, ${f(fin.r[1])}, so C = (${Cx}, ${Cy}) = Q + R − P. On the real input the same walk visits 478 columns and does about 400 such row operations, none longer than 15 entries.`, lines: [29, 30, 31], draw(ctx) { drawFrame(ctx, frames[4], true); } },
+  ];
+  Anim('a3', { vb: '0 0 560 150', code: CODE, steps, ms: 3400 });
+})();
+</script>
+</body>
+</html>

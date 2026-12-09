@@ -1,0 +1,7 @@
+day     = 7
+input   = day07.in
+shared  = libday07.so
+python  = day07.py
+# both parts are coordinate pairs, reported as x*100000 + y
+answer1 = 1995911185
+answer2 = 1753713787
