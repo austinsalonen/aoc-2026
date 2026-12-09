@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 6: Obscured Airfield, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a class="cur" href="day06.html">Day 6</a><a href="day07.html">Day 7</a><a href="day08.html">Day 8</a></nav>
+</div></header>
+<main>
+<h1>Day 6: Obscured Airfield <small>a grid of lights with scrambled IDs: find the middle one, then where another is on a drawing. No breadth-first search; one subtraction per cell. 19 µs.</small></h1>
+<p><span class="pill a">day06.S</span><span class="pill t">AVX2</span><span class="pill t">BMI1/2</span><span class="pill t">no libc</span><span class="pill">685 lines</span></p>
+
+<p class="lede">The input is an adjacency list: <code>1541-312,108,11</code> says light 1541 is wired to lights 312, 108 and 11. The 1681 lights form a 41 × 41 grid, but the IDs are arbitrary and say nothing about where a light sits. Part 1 asks for the ID of the light in the middle. Part 2 says where lights 1, 2 and 3 are on a drawing and asks where light 2026 is. The Python reference runs breadth-first searches from the corners to give every light a grid index and asks z3 for the rigid motion that fits the three anchors (7 ms). The assembly parses the 4859 numbers into fixed-size records with no data-dependent branch, walks one edge of the grid, and then recovers every other cell with a single subtraction, because in a grid the sum of a light's neighbours minus the three it already knows is the fourth.</p>
+
+<h2>1. Parse: a 24-byte record per light, two stores per number</h2>
+<p>Every light has a record indexed by its raw ID: eight 16-bit wire slots, a dword holding the sum of its neighbours' IDs in the low 24 bits and its number of wires in the top byte, and its grid position once known. Slots 0 to 3 are filled by the light's appearances in other lights' lists, slots 4 to 7 by its own list, so the two kinds of update never collide and no slot has to be searched for.</p>
+<p>The text is classified 64 bytes at a time: <code>vpsubb</code>, <code>vpmaxub</code> and <code>vpcmpeqb</code> mark the digits, two <code>vpmovmskb</code> make a 64-bit separator mask, and <code>tzcnt</code>/<code>blsr</code> walk the separators. The digits in front of a separator are read as one dword, "the four bytes before it": <code>pext</code> packs their low nibbles, a mask indexed by the digit count drops the bytes that belong to the previous token, <code>pdep</code> spreads one digit per 16 bits and a single multiply by (1000, 100, 10, 1) sums them into the top word. Numbers of five to eight digits take an out-of-line SWAR fold; a 65536 or larger ID is an error. Each number then updates two records. The light that owns the line is held in registers (its dword as it was at the <code>-</code>, plus what this line has added) and its record is rewritten with a plain store, so the only load per number is the other light's dword. There is no branch on the separator: after a <code>-</code> the number <em>is</em> the line's light, and a <code>cmove</code> chain turns both updates into "add 0, store 0 into a free slot".</p>
+<div id="a1"></div>
+
+<h2>2. The grid without breadth-first search</h2>
+<p>A corner has two wires; the lowest ID with two wires is (0, 0). Row 0 is walked along the boundary: from each light, take the neighbour that has at most three wires and is not where we came from, until the next corner. That gives n. Every other cell is then a subtraction. In a grid the light at (i, j) has at most four neighbours, (i−1, j), (i+1, j), (i, j−1) and (i, j+1), and the parse already summed them, so <em>grid(i, j+1) = sum(i, j) − grid(i−1, j) − grid(i+1, j) − grid(i, j−1)</em>. The grid array has a zero border and ID 0 is never a light, so missing neighbours contribute 0 and the recurrence has no edge cases. Row j+1 depends only on rows j and j−1, so its cells are independent and the loop runs at throughput: about a dozen instructions per cell, no queue, no visited set.</p>
+<p>The checks are as cheap as the fill: each cell must be an unplaced light with a positive ID, and the wires of all placed lights must add up to twice the wires parsed, which proves that every record the parse touched is in the grid. That is what lets the next solve reset exactly those records instead of the whole 1.5 MB table. Part 1 is then read straight out of the array.</p>
+<div id="a2"></div>
+
+<h2>3. Part 2: eight symmetries, three anchors</h2>
+<p>The drawing is the grid under a rigid motion: an offset plus one of the eight symmetries of the square, a signed permutation matrix [[a, b], [c, d]]. Light 1 fixes the offset for a given symmetry; lights 2 and 3 then either land where the puzzle says they are or they do not. A symmetry that places all three gives the query's position as ox + a·i + b·j, oy + c·i + d·j. Two symmetries fitting but placing the query differently is reported as an error (code 6), as is none fitting (5). The Python reference asks z3 the same question; the assembly asks eight times with six multiplies each.</p>
+<p>Manhattan trilateration, the obvious first idea, is not enough: three L1 "circles" can meet in two points, and on the real input they do. Treating the drawing as a rigid motion of the recovered grid is what makes the answer unique.</p>
+<div id="a3"></div>
+
+<h2>Where the time goes</h2>
+<p>Same machine, same session, best of 5000 solves of both parts in a tight loop, with early exits patched into copies of the source:</p>
+<table class="t">
+<tr><th>Through</th><th>Work</th><th class="num">µs</th></tr>
+<tr><td>parse</td><td>1579 lines, 4859 numbers, 3280 wires: classify 64 bytes at a time, two record updates per number.</td><td class="num">17.5</td></tr>
+<tr><td>grid</td><td>Reset the 1681 records of the previous solve, find the corner, walk row 0, fill 1640 cells by subtraction, check the wire count. Part 1.</td><td class="num">19.2</td></tr>
+<tr><td>part 2</td><td>Eight symmetries, at most four mappings each.</td><td class="num">19.2</td></tr>
+</table>
+<p>The parse is nine tenths of the solve and is latency-bound on its memory traffic: 4859 numbers each read one other light's dword from a table 1.5 MB wide, with the IDs in a random order, so most of those loads come from L2. The harness's default best of 201 reports 63 µs in this session: two hundred calls of a few dozen µs are not enough to wake the clock from its idle frequency, and a 5000-call run settles at 19 µs. Days 5 and 7 re-measured at 38.0 and 46.7 µs the same way, matching their earlier figures.</p>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>The IDs are the index.</strong> IDs are below 65536, so a 1.5 MB table of 24-byte records indexed by raw ID replaces any hashing or interning. Only the 1681 records that a solve touched are cleared for the next one; the grid array says which they are.</li>
+<li><strong>Sum, then subtract.</strong> The parse accumulates the sum of each light's neighbour IDs for free, and in a grid that sum minus three known neighbours is the fourth. The breadth-first search, with its queue and visited set and data-dependent branches, becomes a loop of independent subtractions.</li>
+<li><strong>Zero means nothing.</strong> A zero border around the grid, ID 0 never being a light, and a zero slot being free make every "is there a neighbour?" question disappear. The same idea removes the branch on <code>-</code> versus <code>,</code> from the parser: after a <code>-</code> both record updates add 0.</li>
+<li><strong>Hold the hot record in registers.</strong> The line's light would otherwise be loaded, modified and stored once per number on its list, a dependency chain through memory. Keeping its dword and the running additions in registers makes every store a plain store.</li>
+<li><strong>Parse four digits with four instructions.</strong> <code>pext</code>, <code>and</code>, <code>pdep</code>, <code>imul</code>: no loop over digits, no per-length branch except for the rare five-digit case.</li>
+<li><strong>Check in bulk.</strong> One wire count compared to twice the parsed wires validates the whole grid at the end instead of validating each cell's four neighbours as it is placed.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script>
+// ---------------------------------------------------------------- anim 1: parsing one line into records
+(function () {
+  // A synthetic line, preceded by the tail of the previous one ("...9\n").
+  const PREV = '9\n', LINE = '203-1487,12,6\n';
+  const TEXT = PREV + LINE;
+  const isDigit = c => c >= '0' && c <= '9';
+  // the four instructions, as the assembly does them
+  function nibbles(s, p, len) {
+    const bytes = [0, 1, 2, 3].map(k => s.charCodeAt(p - 4 + k));
+    let pext = 0; bytes.forEach((b, k) => pext |= (b & 15) << (4 * k));       // low nibble of each byte, byte k -> nibble k
+    const masks = [0, 0xf000, 0xff00, 0xfff0, 0xffff];
+    const masked = pext & masks[len];
+    const lanes = [0, 1, 2, 3].map(k => (masked >> (4 * k)) & 15);              // pdep: one digit per 16 bits
+    const value = lanes[0] * 1000 + lanes[1] * 100 + lanes[2] * 10 + lanes[3];  // imul by (1000,100,10,1), top word
+    return { bytes, pext, masked, lanes, value };
+  }
+  console.assert(nibbles(TEXT, 5, 3).value === 203 && nibbles(TEXT, 10, 4).value === 1487 && nibbles(TEXT, 13, 2).value === 12 && nibbles(TEXT, 15, 1).value === 6, 'nibble parse');
+  // records: adj[8], sum, wires.  203 has already been listed by two other lights.
+  const rec0 = { 203: { adj: [77, 940, 0, 0, 0, 0, 0, 0], sum: 1017, w: 2 }, 1487: { adj: [0, 0, 0, 0, 0, 0, 0, 0], sum: 0, w: 0 }, 12: { adj: [55, 0, 0, 0, 0, 0, 0, 0], sum: 55, w: 1 }, 6: { adj: [0, 0, 0, 0, 0, 0, 0, 0], sum: 0, w: 0 } };
+  const clone = r => JSON.parse(JSON.stringify(r));
+  const fmtHex = (v, w) => '0x' + v.toString(16).toUpperCase().padStart(w, '0');
+  const X0 = 40, CW = 30, CG = 2;
+  function drawText(ctx, hot, mark) {
+    const chars = TEXT.split('').map(c => c === '\n' ? '\\n' : c);
+    const t = ctx.cells(ctx.g, { x: X0, y: 22, n: chars.length, w: CW, h: 24, gap: CG, vals: chars, font: 12 });
+    chars.forEach((c, i) => t.set(i, null, i < 2 ? 'dim' : hot && hot.includes(i) ? (mark || 'hot') : isDigit(TEXT[i]) ? '' : 'msk'));
+    const d = ctx.cells(ctx.g, { x: X0, y: 50, n: chars.length, w: CW, h: 16, gap: CG, vals: chars.map((c, i) => isDigit(TEXT[i]) ? 0 : 1), font: 9, label: 'sep', labelX: X0 - 2 });
+    chars.forEach((c, i) => d.set(i, null, isDigit(TEXT[i]) ? 'zero' : 'one'));
+    const nl = ctx.cells(ctx.g, { x: X0, y: 68, n: chars.length, w: CW, h: 16, gap: CG, vals: chars.map((c, i) => TEXT[i] === '\n' ? 1 : 0), font: 9, label: 'nl', labelX: X0 - 2 });
+    chars.forEach((c, i) => nl.set(i, null, TEXT[i] === '\n' ? 'one' : 'zero'));
+    return t;
+  }
+  function drawNibbles(ctx, p, len) {
+    const n = nibbles(TEXT, p, len);
+    const y = 96;
+    ctx.text(ctx.g, X0, y + 12, 'dword [s-4]', 'lbl m');
+    const b = ctx.cells(ctx.g, { x: X0 + 90, y, n: 4, w: 36, h: 20, vals: n.bytes.map(v => fmtHex(v, 2)), font: 10 });
+    n.bytes.forEach((v, k) => b.set(k, null, k >= 4 - len ? 'hot' : 'dim'));
+    ctx.text(ctx.g, X0 + 250, y + 12, `pext 0x0f0f0f0f → ${fmtHex(n.pext, 4)}`, 'lbl m');
+    ctx.text(ctx.g, X0 + 250, y + 30, `and mask[${len}] → ${fmtHex(n.masked, 4)}`, 'lbl m');
+    ctx.text(ctx.g, X0, y + 48, 'pdep 000f000f000f000f', 'lbl m');
+    const l = ctx.cells(ctx.g, { x: X0 + 150, y: y + 36, n: 4, w: 36, h: 20, vals: n.lanes, font: 10 });
+    n.lanes.forEach((v, k) => l.set(k, null, k >= 4 - len ? 'hot' : 'dim'));
+    ctx.text(ctx.g, X0 + 310, y + 48, '× (1000, 100, 10, 1), top word', 'lbl m');
+    ctx.text(ctx.g, X0 + 520, y + 48, String(n.value), 'lbl m b', { 'font-size': 13 }).style.fill = 'var(--acc2)';
+  }
+  function drawRecord(ctx, y, id, r, hotSlot, cls, note) {
+    ctx.text(ctx.g, X0, y + 15, `light ${id}`, 'lbl m b');
+    const c = ctx.cells(ctx.g, { x: X0 + 80, y, n: 8, w: 40, h: 22, vals: r.adj.map(v => v || ''), font: 10 });
+    r.adj.forEach((v, k) => c.set(k, null, k === hotSlot ? cls : v ? (k < 4 ? 'id' : 'res') : 'dim'));
+    const s = ctx.cells(ctx.g, { x: X0 + 430, y, n: 2, w: 50, h: 22, vals: [r.sum, r.w], font: 10 });
+    s.set(0, null, hotSlot != null ? cls : ''); s.set(1, null, hotSlot != null ? cls : '');
+    ctx.text(ctx.g, X0 + 80, y + 36, 'slots 0-3: listed by others   4-7: its own list', 'note');
+    ctx.text(ctx.g, X0 + 430, y + 36, 'sum, wires', 'note');
+    if (note) ctx.text(ctx.g, X0 + 80, y - 6, note, 'note hot');
+  }
+  const CODE = [
+    ".Lsep:",
+    "        tzcnt   rax, rbx",
+    "        add     rax, r12                # s: the separator",
+    "        mov     edx, [r14 + rax - 4]    # the four bytes before it",
+    "        mov     ecx, eax",
+    "        sub     ecx, ebp                # digits in front of it",
+    "        lea     rbp, [rax + 1]",
+    "        movzx   eax, byte ptr [r14 + rax]",
+    "        jz      .Lempty",
+    "        cmp     ecx, 4",
+    "        ja      .Llong_id               # 5..8 digits: SWAR fold",
+    "        pext    edx, edx, [rip + .Lm0f]",
+    "        and     edx, [rsp + 80 + rcx*4]",
+    "        pdep    rdx, rdx, [rip + .Lm000f]",
+    "        imul    rdx, [rip + .Lmul]",
+    "        shr     rdx, 48",
+    ".Lhave_id:                              # edx = ID, eax = separator",
+    "        lea     rsi, [rdx + rdx*2]",
+    "        lea     rsi, [r15 + rsi*8]      # B: this number's record",
+    "        mov     ecx, [rsi + NODE + R_SUM]",
+    "        movzx   r9d, byte ptr [rsi + NODE + R_DEG]",
+    "        and     r9d, 3                  # B's free slot",
+    "        cmp     eax, 45                 # '-'?",
+    "        lea     eax, [r11 + 0x1000000]  # B gains A and a wire ...",
+    "        cmove   eax, [rsp + 72]         #   ... or nothing",
+    "        cmove   rdi, rsi                # B becomes A",
+    "        cmove   r8d, ecx                # its dword is A's base",
+    "        cmove   r13d, [rsp + 72]        # A's list is empty so far",
+    "        cmove   r11d, edx",
+    "        lea     edx, [rdx + 0x1000000]  # A gains B and a wire (or nothing)",
+    "        cmove   edx, [rsp + 72]",
+    "        mov     word ptr [rsi + r9*2 + NODE], ax      # B.adj[w&3] = A",
+    "        add     eax, ecx",
+    "        mov     [rsi + NODE + R_SUM], eax             # B.sum += A, wires++",
+    "        mov     r9d, r13d",
+    "        shr     r9d, 24                               # k: wires on A's list",
+    "        add     r13d, edx",
+    "        mov     word ptr [rdi + r9*2 + NODE + 8], dx  # A.adj[4+k] = B",
+    "        lea     ecx, [r8 + r13]",
+    "        mov     [rdi + NODE + R_SUM], ecx             # A: base + list",
+    ".Lsep_next:",
+    "        blsr    rbx, rbx",
+    "        jnz     .Lsep",
+  ];
+  // replay the parser's record updates on the line
+  const states = []; let rec = clone(rec0), A = null, base = 0, added = { sum: 0, w: 0 };
+  const seps = []; for (let i = 2; i < TEXT.length; i++) if (!isDigit(TEXT[i])) seps.push(i);
+  let start = 2;
+  for (const s of seps) {
+    const id = +TEXT.slice(start, s), len = s - start; start = s + 1;
+    const B = rec[id];
+    if (TEXT[s] === '-') { A = id; base = { sum: B.sum, w: B.w }; added = { sum: 0, w: 0 }; states.push({ s, id, len, rec: clone(rec), kind: '-', slotB: null }); continue; }
+    const slotB = B.w & 3; B.adj[slotB] = A; B.sum += A; B.w++;
+    const k = added.w; rec[A].adj[4 + k] = id; added.sum += id; added.w++;
+    rec[A].sum = base.sum + added.sum; rec[A].w = base.w + added.w;
+    states.push({ s, id, len, rec: clone(rec), kind: TEXT[s], slotB, k });
+  }
+  console.assert(rec[203].adj.join() === '77,940,0,0,1487,12,6,0' && rec[203].sum === 1017 + 1505 && rec[203].w === 5, 'records');
+  const S = i => states[i];
+  const steps = [
+    { cap: '<b>Classify 64 bytes at once.</b> <code>vpsubb</code> \'0\', <code>vpmaxub</code> 9, <code>vpcmpeqb</code> 9: a byte is a digit iff it is still 9 after the clamp. Two <code>vpmovmskb</code> and a <code>not</code> make the 64-bit separator mask; a second compare finds the newlines, which are only counted. The two leading bytes belong to the previous line.', lines: [], draw(ctx) { drawText(ctx); } },
+    { cap: '<b><code>tzcnt</code> the first separator</b>, the <code>-</code> at s = 5. The number in front of it is s − start = 3 bytes long. The dword at s − 4 holds those three digits and one byte of the previous line.', lines: [1, 2, 3, 4, 5, 6, 7, 8], draw(ctx) { drawText(ctx, [2, 3, 4], 'hot').set(5, null, 'res'); drawNibbles(ctx, 5, 3); } },
+    { cap: '<b>Four instructions, no digit loop.</b> <code>pext</code> keeps the low nibble of each byte (a digit\'s value, or junk for the stray byte); the mask for length 3 drops the junk; <code>pdep</code> spreads the digits 16 bits apart; one multiply by (1000, 100, 10, 1) adds them up in the top word: 203.', lines: [10, 11, 12, 13, 14, 15], draw(ctx) { drawText(ctx, [2, 3, 4], 'hot'); drawNibbles(ctx, 5, 3); } },
+    { cap: '<b>The separator was <code>-</code></b>, so 203 is the line\'s light A. The <code>cmove</code> chain makes its record the one held in registers (its dword, 1017 | 2 wires, is the base), empties the running list, and turns both updates into adding 0 and storing 0 into a free slot. No branch.', lines: [22, 23, 24, 25, 26, 27, 28, 29, 30], draw(ctx) { drawText(ctx, [5], 'res'); drawRecord(ctx, 100, 203, S(0).rec[203], 2, 'dim', 'A: held in registers'); } },
+    { cap: '<b>1487</b>, four digits, then a <code>,</code>. B = 1487 has no wires yet, so A goes into its slot 0 and its sum becomes 203 | 1 wire: one load, two stores. A\'s record gets 1487 in slot 4 + 0 and is rewritten as base + (1487 | 1 wire), a plain store from registers.', lines: [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 35, 36, 37, 38], draw(ctx) { drawText(ctx, [6, 7, 8, 9], 'hot').set(10, null, 'res'); drawNibbles(ctx, 10, 4); drawRecord(ctx, 160, 1487, S(1).rec[1487], S(1).slotB, 'hot'); drawRecord(ctx, 220, 203, S(1).rec[203], 4 + S(1).k, 'res'); } },
+    { cap: '<b>12</b>: B = 12 was already listed once by light 55, so its wires & 3 = 1 picks slot 1. A gets 12 in slot 5; its running additions are now 1499 | 2.', lines: [17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 35, 36, 37, 38], draw(ctx) { drawText(ctx, [11, 12], 'hot').set(13, null, 'res'); drawRecord(ctx, 160, 12, S(2).rec[12], S(2).slotB, 'hot'); drawRecord(ctx, 220, 203, S(2).rec[203], 4 + S(2).k, 'res'); } },
+    { cap: '<b>6</b>, then the newline, which is just another separator. A\'s final record: slots 0-1 from earlier lines, slots 4-6 its own list, sum 2522, 5 wires. 4859 numbers, two stores each, and the next <code>-</code> switches A without a branch.', lines: [17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41], draw(ctx) { drawText(ctx, [14], 'hot').set(15, null, 'res'); drawRecord(ctx, 160, 6, S(3).rec[6], S(3).slotB, 'hot'); drawRecord(ctx, 220, 203, S(3).rec[203], 4 + S(3).k, 'res'); } },
+  ];
+  Anim('a1', { vb: '0 0 600 290', code: CODE, steps, ms: 3400 });
+})();
+
+// ---------------------------------------------------------------- anim 2: the grid by subtraction (the puzzle's example)
+(function () {
+  const LINES = ['7-8', '6-9,8', '1-4,6', '5-7,6,2', '9-2,4', '3-1', '8-3'];
+  // the assembly's records: slots 0-3 from appearances in lists, 4-7 own list; sum; wires
+  const rec = {};
+  const R = id => rec[id] || (rec[id] = { adj: [0, 0, 0, 0, 0, 0, 0, 0], sum: 0, w: 0 });
+  for (const l of LINES) {
+    const [a, rest] = l.split('-'); const A = +a; R(A);
+    rest.split(',').map(Number).forEach((B, k) => {
+      const rb = R(B); rb.adj[rb.w & 3] = A; rb.sum += A; rb.w++;
+      const ra = R(A); ra.adj[4 + k] = B; ra.sum += B; ra.w++;
+    });
+  }
+  const ids = Object.keys(rec).map(Number).sort((a, b) => a - b);
+  const c0 = ids.find(id => rec[id].w === 2);
+  // row 0: walk the boundary
+  const row0 = [c0]; let prev = 0, cur = c0;
+  for (;;) {
+    const r = rec[cur];
+    if (row0.length > 1 && r.w === 2) break;
+    const nxt = r.adj.find(v => v && v !== prev && rec[v].w <= 3);
+    prev = cur; cur = nxt; row0.push(cur);
+  }
+  const n = row0.length;
+  const grid = [row0];                                   // grid[j][i]
+  const at = (i, j) => (i < 0 || i >= n || j < 0) ? 0 : (grid[j] ? grid[j][i] : 0);
+  for (let j = 1; j < n; j++) {
+    grid[j] = [];
+    for (let i = 0; i < n; i++) grid[j][i] = rec[at(i, j - 1)].sum - at(i - 1, j - 1) - at(i + 1, j - 1) - at(i, j - 2);
+  }
+  console.assert(n === 3 && c0 === 2 && grid.flat().join() === '2,5,7,9,6,8,4,1,3', 'example grid', grid);
+  console.assert(grid[1][1] === 6, 'centre');
+  const CODE = [
+    ".Lfind_c0:                      # the lowest ID with two wires is (0,0)",
+    "        cmp     byte ptr [r8 + rax*8 + R_DEG], 2",
+    "        je      .Lgot_c0",
+    ".Lwalk:                         # row 0 along the boundary",
+    "        mov     word ptr [rdi + rsi*2], cx",
+    "        ...",
+    "        cmp     r11d, 2         # the next corner ends it: n = i + 1",
+    "        je      .Lwalk_end",
+    ".Lwalk_slot:                    # a neighbour with <= 3 wires, not the previous light",
+    "        movzx   r9d, word ptr [rax + rbx*2]",
+    "        cmp     r9d, edx",
+    "        je      .Lwalk_next_slot",
+    "        cmp     byte ptr [r8 + r11*8 + R_DEG], 3",
+    "        jbe     .Lwalk_found",
+    "",
+    ".Lcell:                         # grid(i,j) = sum(i,j-1) - (i-1,j-1) - (i+1,j-1) - (i,j-2)",
+    "        movzx   eax, word ptr [rdi + rsi*2]",
+    "        lea     rax, [rax + rax*2]",
+    "        mov     eax, [r8 + rax*8 + R_SUM]",
+    "        and     eax, 0xffffff   # sum of its neighbours",
+    "        movzx   ecx, word ptr [rdi + rsi*2 - 2]",
+    "        sub     eax, ecx",
+    "        movzx   ecx, word ptr [rdi + rsi*2 + 2]",
+    "        sub     eax, ecx",
+    "        movzx   ecx, word ptr [rdi + rsi*2 - STRIDE*2]",
+    "        sub     eax, ecx",
+    "        lea     ecx, [rax - 1]",
+    "        cmp     ecx, 65535      # a light, 1..65535?",
+    "        jae     .Lerr_shape",
+    "        mov     word ptr [rdi + rsi*2 + STRIDE*2], ax",
+    "        ...                     # mark it placed, add its wires",
+    "        inc     esi",
+    "        cmp     esi, r9d",
+    "        jb      .Lcell",
+  ];
+  const GX = 230, GY = 30, CW = 40, CG = 3;
+  function drawGrid(ctx, placed, hot, result, sources) {
+    // (n+2) x (n+2) with the zero border; row j top to bottom, i left to right
+    for (let j = -1; j <= n; j++) {
+      const vals = [], cls = [];
+      for (let i = -1; i <= n; i++) {
+        const border = i < 0 || i >= n || j < 0 || j >= n;
+        const key = `${i},${j}`;
+        const v = border ? 0 : (placed.has(key) ? grid[j][i] : '');
+        vals.push(border ? '0' : v);
+        cls.push(result === key ? 'res' : hot && hot.includes(key) ? 'hot' : sources && sources.includes(key) ? 'msk' : border ? 'zero' : placed.has(key) ? 'id' : 'dim');
+      }
+      const c = ctx.cells(ctx.g, { x: GX, y: GY + (j + 1) * (CW + CG), n: n + 2, w: CW, h: CW, gap: CG, vals, font: 13 });
+      cls.forEach((k, i) => c.set(i, null, k));
+    }
+    ctx.text(ctx.g, GX, GY - 8, 'i →', 'lbl m'); ctx.text(ctx.g, GX - 24, GY + 52, 'j', 'lbl m'); ctx.text(ctx.g, GX - 24, GY + 62, '↓', 'lbl m');
+  }
+  function drawRecords(ctx, hot) {
+    ctx.text(ctx.g, 14, 22, 'records after the parse', 'lbl b');
+    ids.forEach((id, k) => {
+      const y = 32 + k * 22;
+      const r = rec[id];
+      const t = ctx.text(ctx.g, 14, y + 12, `${id}: adj ${r.adj.filter(Boolean).join(' ')}`, 'lbl m', { 'font-size': 10 });
+      const c = ctx.cells(ctx.g, { x: 120, y, n: 2, w: 36, h: 18, vals: [r.sum, r.w], font: 10 });
+      const h = hot && hot.includes(id);
+      c.set(0, null, h ? 'hot' : ''); c.set(1, null, h ? 'hot' : r.w === 2 ? 'res' : '');
+      if (h) t.style.fill = 'var(--acc)';
+    });
+    ctx.text(ctx.g, 120, 32 + ids.length * 22 + 10, 'sum  wires', 'note');
+  }
+  const P = new Set();
+  const key = (i, j) => `${i},${j}`;
+  const steps = [
+    { cap: '<b>The example: nine lights, seven lines.</b> After the parse each record holds its neighbours, their sum and its wire count. Four lights have two wires: the corners. The lowest, light 2, is (0, 0). The grid array has a zero border and no light has ID 0.', lines: [1, 2, 3], draw(ctx) { P.clear(); P.add(key(0, 0)); drawRecords(ctx, [2]); drawGrid(ctx, P, null, key(0, 0)); } },
+    { cap: '<b>Walk row 0 along the boundary.</b> From 2, its first slot holds 5, which has 3 wires: a boundary light, and not where we came from. Place it at (1, 0).', lines: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], draw(ctx) { P.add(key(1, 0)); drawRecords(ctx, [5]); drawGrid(ctx, P, [key(0, 0)], key(1, 0)); } },
+    { cap: '<b>From 5</b>: slot 4 holds 7, two wires, not 2. It is a corner, so the walk ends: n = 3. The interior light 6 was skipped because it has four wires.', lines: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], draw(ctx) { P.add(key(2, 0)); drawRecords(ctx, [7]); drawGrid(ctx, P, [key(1, 0)], key(2, 0)); } },
+    { cap: '<b>Row 1 by subtraction.</b> (0, 1) = sum(2) − grid(−1, 0) − grid(1, 0) − grid(0, −1) = 14 − 0 − 5 − 0 = 9. The border zeros stand in for the neighbours that do not exist.', lines: [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30], draw(ctx) { P.add(key(0, 1)); drawRecords(ctx, [2]); drawGrid(ctx, P, [key(0, 0)], key(0, 1), [key(-1, 0), key(1, 0), key(0, -1)]); } },
+    { cap: '<b>(1, 1) = sum(5) − 2 − 7 − 0 = 15 − 9 = 6.</b> Each cell is a load of the light above, a load of its sum, three loads from the two rows above and three subtractions. Nothing in the row depends on anything else in the row.', lines: [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30], draw(ctx) { P.add(key(1, 1)); drawRecords(ctx, [5]); drawGrid(ctx, P, [key(1, 0)], key(1, 1), [key(0, 0), key(2, 0), key(1, -1)]); } },
+    { cap: '<b>(2, 1) = sum(7) − 5 − 0 − 0 = 13 − 5 = 8.</b> The result must be an unplaced light with ID 1..65535 or the solve fails with "not a grid".', lines: [26, 27, 28, 29, 30, 31], draw(ctx) { P.add(key(2, 1)); drawRecords(ctx, [7]); drawGrid(ctx, P, [key(2, 0)], key(2, 1), [key(1, 0), key(3, 0), key(2, -1)]); } },
+    { cap: '<b>Row 2</b>: (0, 2) = sum(9) − 0 − 6 − 2 = 12 − 8 = 4; (1, 2) = sum(6) − 9 − 8 − 5 = 23 − 22 = 1; (2, 2) = sum(8) − 6 − 0 − 7 = 16 − 13 = 3. Here the (i, j−2) term is a real light, the one the recurrence came from.', lines: [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34], draw(ctx) { P.add(key(0, 2)); P.add(key(1, 2)); P.add(key(2, 2)); drawRecords(ctx, [9, 6, 8]); drawGrid(ctx, P, [key(0, 1), key(1, 1), key(2, 1)], null); } },
+    { cap: '<b>Done, and checked.</b> The placed lights have 2+3+2+3+4+3+2+3+2 = 24 wires, twice the 12 wires parsed, so every record the parse touched is in the grid and the next solve resets exactly these nine. Part 1 is grid(1, 1) = <b>6</b>. On the real input: 41 × 41, 1640 cells by subtraction, under 2 µs.', lines: [], draw(ctx) { drawRecords(ctx); drawGrid(ctx, P, null, key(1, 1)); } },
+  ];
+  Anim('a2', { vb: '0 0 480 250', code: CODE, steps, ms: 3400 });
+})();
+
+// ---------------------------------------------------------------- anim 3: the eight symmetries (the example's part 2)
+(function () {
+  // grid indices from anim 2's recovery of the example, (i, j)
+  const IDX = { 2: [0, 0], 5: [1, 0], 7: [2, 0], 9: [0, 1], 6: [1, 1], 8: [2, 1], 4: [0, 2], 1: [1, 2], 3: [2, 2] };
+  const ANCH = { 1: [11, 20], 2: [10, 22], 3: [12, 20] }, QUERY = 7;
+  const SYMS = [[1, 0, 0, 1], [-1, 0, 0, 1], [1, 0, 0, -1], [-1, 0, 0, -1], [0, 1, 1, 0], [0, -1, 1, 0], [0, 1, -1, 0], [0, -1, -1, 0]];
+  const map = (s, o, id) => { const [i, j] = IDX[id]; return [o[0] + s[0] * i + s[1] * j, o[1] + s[2] * i + s[3] * j]; };
+  const tries = SYMS.map(s => {
+    const m1 = map(s, [0, 0], 1), o = [ANCH[1][0] - m1[0], ANCH[1][1] - m1[1]];
+    const p2 = map(s, o, 2), p3 = map(s, o, 3);
+    const ok2 = p2[0] === ANCH[2][0] && p2[1] === ANCH[2][1], ok3 = ok2 && p3[0] === ANCH[3][0] && p3[1] === ANCH[3][1];
+    return { s, o, p2, p3, ok2, ok3, q: ok3 ? map(s, o, QUERY) : null };
+  });
+  const fits = tries.filter(t => t.ok3);
+  console.assert(fits.length === 1 && fits[0].q.join() === '12,22', 'example part 2', tries);
+  const CODE = [
+    ".Lsym:                          # symmetry ebx = 0..7: a, b, c, d bytes",
+    "        movsx   eax, byte ptr [r9 + rbx*4]",
+    "        movsx   edx, byte ptr [r9 + rbx*4 + 1]",
+    "        movsx   esi, byte ptr [r9 + rbx*4 + 2]",
+    "        movsx   edi, byte ptr [r9 + rbx*4 + 3]",
+    "        xor     r10d, r10d      # offset 0 for now",
+    "        xor     r11d, r11d",
+    "        lea     rcx, [rsp + 32] # light 1 fixes the offset",
+    "        call    .Lmap",
+    "        mov     r10d, [r12 + 4]",
+    "        sub     r10d, ecx       # ox = x1 - (a*i + b*j)",
+    "        mov     r11d, [r12 + 8]",
+    "        sub     r11d, ebp       # oy",
+    "        lea     rcx, [rsp + 40] # light 2 must land where it belongs",
+    "        call    .Lmap",
+    "        cmp     ecx, [r12 + 12]",
+    "        jne     .Lsym_next",
+    "        cmp     ebp, [r12 + 16]",
+    "        jne     .Lsym_next",
+    "        lea     rcx, [rsp + 48] # and light 3",
+    "        call    .Lmap",
+    "        ...",
+    "        lea     rcx, [rsp + 24] # the query",
+    "        call    .Lmap",
+    "        imul    ecx, ecx, 100",
+    "        add     ecx, ebp        # x*100 + y",
+    "        cmp     dword ptr [rsp + 56], 0",
+    "        je      .Lsym_first",
+    "        cmp     ecx, [rsp + 60] # a second fit must agree",
+    "        jne     .Lerr_ambig",
+    ".Lsym_next:",
+    "        inc     ebx",
+    "        cmp     ebx, 8",
+    "        jb      .Lsym",
+    "",
+    ".Lmap:                          # ecx = ox + a*i + b*j, ebp = oy + c*i + d*j",
+    "        mov     r13d, [rcx]",
+    "        mov     r14d, [rcx + 4]",
+    "        mov     ecx, r13d",
+    "        imul    ecx, eax",
+    "        mov     ebp, r14d",
+    "        imul    ebp, edx",
+    "        add     ecx, ebp",
+    "        add     ecx, r10d",
+    "        imul    r14d, edi",
+    "        imul    r13d, esi",
+    "        lea     ebp, [r13 + r14]",
+    "        add     ebp, r11d",
+    "        ret",
+  ];
+  const sgn = v => v < 0 ? '−1' : v > 0 ? '1' : '0';
+  function drawIndexGrid(ctx) {
+    ctx.text(ctx.g, 14, 22, 'recovered grid (i, j)', 'lbl b');
+    for (let j = 0; j < 3; j++) {
+      const vals = [0, 1, 2].map(i => Object.keys(IDX).find(k => IDX[k][0] === i && IDX[k][1] === j));
+      const c = ctx.cells(ctx.g, { x: 14, y: 30 + j * 30, n: 3, w: 30, h: 28, vals, font: 12 });
+      vals.forEach((v, i) => c.set(i, null, v == QUERY ? 'res' : ANCH[v] ? 'hot' : 'id'));
+    }
+    ctx.text(ctx.g, 14, 132, '1 (1,2)   2 (0,0)', 'note', { 'font-size': 10 });
+    ctx.text(ctx.g, 14, 146, '3 (2,2)   7 (2,0)', 'note', { 'font-size': 10 });
+  }
+  function drawDrawing(ctx, t) {
+    // the drawing: x right, y up, anchors where the puzzle says, the grid placed under symmetry t
+    const X = 170, Y = 150, SC = 28;
+    ctx.text(ctx.g, X - 11, 22, 'the drawing (x, y)', 'lbl b');
+    const px = x => X + (x - 9) * SC, py = y => Y - (y - 19) * SC;
+    for (let x = 9; x <= 14; x++) for (let y = 19; y <= 23; y++) {
+      const d = ctx.el('circle', { cx: px(x), cy: py(y), r: 1.5, fill: 'var(--fg3)' }); ctx.g.appendChild(d);
+    }
+    for (const [id, [x, y]] of Object.entries(ANCH)) {
+      const ring = ctx.el('circle', { cx: px(x), cy: py(y), r: 14, fill: 'none', stroke: 'var(--acc)', 'stroke-dasharray': '3 2' }); ctx.g.appendChild(ring);
+    }
+    ctx.text(ctx.g, X - 11, Y + 34, 'anchors 1: 11,20  2: 10,22  3: 12,20', 'note hot', { 'font-size': 10 });
+    ctx.text(ctx.g, X - 11, Y + 48, 'x right, y up; rings: anchor spots', 'note', { 'font-size': 10 });
+    if (!t) return;
+    for (const id in IDX) {
+      const [x, y] = map(t.s, t.o, +id);
+      const ok = !ANCH[id] || (ANCH[id][0] === x && ANCH[id][1] === y);
+      const c = ctx.cells(ctx.g, { x: px(x) - 11, y: py(y) - 11, n: 1, w: 22, h: 22, vals: [id], font: 11 });
+      c.set(0, null, +id === QUERY ? (t.ok3 ? 'res' : 'dim') : ANCH[id] ? (ok ? 'hot' : 'bad') : 'id');
+    }
+  }
+  function drawTable(ctx, upto) {
+    const X = 356;
+    ctx.text(ctx.g, X, 22, 'a  b  c  d', 'lbl m', { 'font-size': 10 });
+    ctx.text(ctx.g, X + 90, 22, '2 at', 'lbl m', { 'font-size': 10 });
+    ctx.text(ctx.g, X + 146, 22, '3 at', 'lbl m', { 'font-size': 10 });
+    tries.forEach((t, k) => {
+      const y = 30 + k * 24;
+      const c = ctx.cells(ctx.g, { x: X, y, n: 4, w: 18, h: 20, gap: 1, vals: t.s.map(sgn), font: 10 });
+      const shown = k <= upto;
+      c.cls(shown ? (t.ok3 ? 'res' : k === upto ? 'hot' : 'dim') : 'dim');
+      if (shown) {
+        const r = ctx.cells(ctx.g, { x: X + 90, y, n: 2, w: 52, h: 20, gap: 4, vals: [t.p2.join(','), t.ok2 ? t.p3.join(',') : '–'], font: 10 });
+        r.set(0, null, t.ok2 ? 'res' : 'bad'); r.set(1, null, !t.ok2 ? 'dim' : t.ok3 ? 'res' : 'bad');
+      }
+    });
+  }
+  const steps = [
+    { cap: '<b>The example\'s part 2.</b> Lights 1, 2 and 3 are at (11, 20), (10, 22) and (12, 20) on the drawing; where is light 7? In the recovered grid they are (1, 2), (0, 0), (2, 2) and 7 is (2, 0). The drawing is this grid moved rigidly: an offset and one of eight symmetries.', lines: [], draw(ctx) { drawIndexGrid(ctx); drawDrawing(ctx); drawTable(ctx, -1); } },
+    { cap: '<b>Symmetry 0, the identity.</b> Light 1 at (1, 2) must map to (11, 20): offset (10, 18). Light 2 at (0, 0) then lands at (10, 18), not (10, 22). Rejected after one mapping; light 3 is never computed.', lines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], draw(ctx) { drawIndexGrid(ctx); drawDrawing(ctx, tries[0]); drawTable(ctx, 0); } },
+    { cap: '<b>Symmetry 1</b>, x mirrored: offset (12, 18), light 2 at (12, 18). Rejected.', lines: [14, 15, 16, 17], draw(ctx) { drawIndexGrid(ctx); drawDrawing(ctx, tries[1]); drawTable(ctx, 1); } },
+    { cap: '<b>Symmetry 2</b>, y mirrored: offset (10, 22). Light 2 lands at (10, 22), so light 3 is tried too: (2, 2) → (12, 20). Both fit. The query (2, 0) maps to <b>(12, 22)</b>, remembered as the first fit.', lines: [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27], draw(ctx) { drawIndexGrid(ctx); drawDrawing(ctx, tries[2]); drawTable(ctx, 2); } },
+    { cap: '<b>The other five</b> all fail on light 2. Had a second symmetry fit and placed the query elsewhere, the solve would return error 6 rather than guess; three anchors in general position never allow that. The real input\'s anchors are not collinear and one symmetry fits.', lines: [28, 29, 30, 31, 32, 33, 34], draw(ctx) { drawIndexGrid(ctx); drawDrawing(ctx, tries[2]); drawTable(ctx, 7); } },
+    { cap: '<b>Why not trilaterate?</b> The Manhattan distances from the three anchors to light 7 are 3, 2 and 2 on the drawing, and also on the grid, since a rigid motion of the square preserves L1 distance. But three L1 circles can meet in two points; on the real input they do. The symmetry fit uses the whole grid\'s structure and is unique.', lines: [], draw(ctx) { drawIndexGrid(ctx); drawDrawing(ctx, tries[2]); drawTable(ctx, 7); } },
+  ];
+  Anim('a3', { vb: '0 0 560 230', code: CODE, steps, ms: 3600 });
+})();
+</script>
+</body>
+</html>

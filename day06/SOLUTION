@@ -1,0 +1,7 @@
+day     = 6
+input   = day06.in
+shared  = libday06.so
+python  = day06.py
+answer1 = 1072
+# part 2 is a coordinate pair, reported as x*100 + y: 31,38
+answer2 = 3138
