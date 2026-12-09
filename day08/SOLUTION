@@ -1,0 +1,9 @@
+day     = 8
+input   = day08.in
+shared  = libday08.so
+python  = day08.py
+# both answers are strings; each letter is reported as its 0-based position in the
+# seed, as a decimal digit (seed hqrnpjkg: h=0 q=1 r=2 n=3 p=4 j=5 k=6 g=7)
+# part 1 pqrpnrkjpnhgkjpq, part 2 rhgkkrnhgkjpqrhg
+answer1 = 4124326543076541
+answer2 = 2076623076541207
