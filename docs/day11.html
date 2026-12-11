@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 11: Sprawling Warehouse, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day06.html">Day 6</a><a href="day07.html">Day 7</a><a href="day08.html">Day 8</a><a class="cur" href="day11.html">Day 11</a></nav>
+</div></header>
+<main>
+<h1>Day 11: Sprawling Warehouse <small>which integers does a 184-line program of shifts and reflections send to 2026? 1.4·10<sup>14</sup> of them, in 116 968 intervals, found by running the program backwards. 146 µs.</small></h1>
+<p><span class="pill a">day11.S</span><span class="pill t">AVX2</span><span class="pill t">no libc</span><span class="pill">700 lines</span></p>
+
+<p class="lede">The warehouse software is a program for a machine with one register. Every line is <code>acc = acc + X</code> or <code>acc = X - acc</code>, optionally guarded by <code>if acc &lt; Y</code> or <code>if acc &gt; Y</code>. Part 1 runs it on 2026. Part 2 asks the reverse question: how many starting values, over all the integers, end at 2026? For the example that is 40 values between 412 and 507. For the puzzle input it is 142 616 960 451 768, so nothing that enumerates starting values can work; the answer has to be produced as a set of intervals, and the program has to be run backwards to get it.</p>
+
+<h2>1. The machine, forwards</h2>
+<p>Each instruction is one of two maps of the integer line: a translation <code>v → v + X</code> or a reflection <code>v → X − v</code>. A condition makes it apply on one side of Y and leave the value alone on the other. Part 1 is twelve (or 184) such steps from 2026; the animation runs the example.</p>
+<div id="a1"></div>
+
+<h2>2. Backwards, as intervals</h2>
+<p>Forwards, the program is a piecewise map, and a first attempt at part 2 followed the pieces: split the line of starting values wherever a condition's outcome changes, track the affine map on each piece, and read off the pieces that reach 2026. On the example that gives the 40 answers at once. On the puzzle input it never finishes: the pieces double at almost every conditional, and they have to, because the final answer contains runs of over 10<sup>9</sup> consecutive starting values that all end at the same place, and a map of slope ±1 can only do that with a separate piece for each of them.</p>
+<p>Backwards there is no such explosion. Start with the set {2026} and ask, for the last instruction, which values the accumulator could have held before it: on the side of Y where the instruction ran, the preimages of the set under the translation or reflection; on the other side, the set itself. Both are sets of intervals, and the two sides are complementary half-lines, so they never interleave and at most one pair of intervals touches. Repeat for every instruction up to the first. The set grows, but it grows as a set, not as a tree of histories: on the puzzle input it stays under 50 intervals for 150 instructions, then doubles a handful of times to 116 968. The count is the sum of the interval lengths.</p>
+<div id="a2"></div>
+
+<h2>3. The array and the transform</h2>
+<p>The assembly keeps the set as a sorted array of (lo, hi) qword pairs, but it does not store the values themselves. The array holds stored values v together with a transform T = (s, b), s = ±1, meaning the actual value is s·v + b. An unconditional instruction then costs nothing: backwards, <code>acc = acc + X</code> sets b ← b − X and <code>acc = X − acc</code> sets s ← −s, b ← X − b, and the 116 968 intervals stay where they are. Ninety-three of the 184 instructions are unconditional.</p>
+<p>A conditional instruction has to touch the array, and the point is to touch it as little as possible. The two parts of the result are each a half-line of the actual values, and because T is monotone each is a prefix or a suffix of the array, found with one binary search per part (the part that ran the instruction is also selected by a half-line, through T′ = f<sup>−1</sup> ∘ T). The skipped part A is copied unchanged into the other buffer; the ran part B is copied through g = T<sup>−1</sup> ∘ T′, which in stored coordinates is either a translation, <code>vpaddq</code> of a broadcast constant, two intervals per <code>ymm</code>, or a reflection, which also reverses the order: <code>vpermq 0x1B</code> flips the four qwords so that the last interval's (lo, hi) becomes the first interval's (hi, lo), and a <code>vpsubq</code> from the constant finishes the map. The one interval of each part that straddles Y is clipped afterwards, at the junction between the two parts, and merged if the two sides meet. Then the buffers swap.</p>
+<p>The animation follows four instructions of the example in stored coordinates: a reflection that only touches T, a translation whose two parts overlap in the source and merge at the junction, another free step, and a reflection that reverses a five-interval part into the other buffer.</p>
+<div id="a3"></div>
+
+<h2>What was slow</h2>
+<p>The forward piece-tracking solution, in Python, did not finish on the puzzle input in two minutes; the interval version of the same algorithm takes 231 ms in Python and 146 µs in assembly (best of 3001 harness calls; 150 µs in a tight loop, 224 µs cold).</p>
+<table class="t">
+<tr><th>Version</th><th>Approach</th><th class="num">time</th></tr>
+<tr><td>Python, forward</td><td>Pieces of the start line, split at every condition. Exponential on the puzzle input.</td><td class="num">&gt; 120 s</td></tr>
+<tr><td>Python, backward</td><td>Preimages of {2026} as merged intervals, a sort per instruction.</td><td class="num">231 ms</td></tr>
+<tr><td>day11.S</td><td>The same set with the transform held in two registers, binary-searched parts and AVX2 copies into a second buffer.</td><td class="num">146 µs</td></tr>
+</table>
+<p>About 720 000 intervals are copied in all, 16 bytes read and 16 written each, and that is where the 146 µs go: roughly one cycle per interval, which is the rate the two 1.9 MB buffers can be streamed through L2. The copy is already the minimum for a two-buffer scheme. The next step, not taken, would keep the larger of the two parts in place and copy only the smaller one to its free side, which halves the traffic on the big steps but needs the array to float inside its buffer and a reversed copy that may overlap its own source.</p>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>Work backwards from the answer.</strong> Forwards the function has more pieces than can be enumerated; backwards the set of preimages is a few thousand intervals until the very end, and its size is the answer's complexity, not the program's.</li>
+<li><strong>Keep the transform, not the data.</strong> Half the instructions are a translation or a reflection of the whole set. Two registers hold the sign and the offset, and nothing is copied.</li>
+<li><strong>Half-lines are prefixes.</strong> Both parts of a conditional step are contiguous runs of the sorted array, so there is no per-interval test: two binary searches, then straight copies.</li>
+<li><strong>Two sides never interleave.</strong> The ran and skipped sides are complementary half-lines, so the result is one part followed by the other, with one clip and one possible merge at the junction, and no merge pass.</li>
+<li><strong>A reflection is a permute.</strong> Reversing the order and swapping lo with hi is the same qword permutation, <code>vpermq 0x1B</code>, so a reflected part costs the same as a translated one.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script>
+const LINES = [
+  'acc = acc + 48 if acc < 460', 'acc = 1538 - acc', 'acc = 2109 - acc if acc > 1055', 'acc = acc + 513',
+  'acc = acc + -8 if acc > 1554', 'acc = 3937 - acc', 'acc = 4773 - acc if acc > 2385', 'acc = acc + 1 if acc > 2380',
+  'acc = 4765 - acc if acc < 2382', 'acc = acc + -1 if acc < 2384', 'acc = 4769 - acc if acc < 2385', 'acc = acc + -359'];
+const PROG = LINES.map(l => {
+  const m = /^acc = (?:acc \+ (-?\d+)|(-?\d+) - acc)(?: if acc ([<>]) (-?\d+))?$/.exec(l);
+  return { kind: m[1] != null ? 'add' : 'sub', x: +(m[1] != null ? m[1] : m[2]), op: m[3] || null, y: m[4] != null ? +m[4] : null, text: l };
+});
+const START = 2026;
+const holds = (acc, p) => !p.op || (p.op === '<' ? acc < p.y : acc > p.y);
+const apply = (acc, p) => p.kind === 'add' ? acc + p.x : p.x - acc;
+const esc = s => s.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const span = ([lo, hi]) => lo === hi ? `${lo}` : `${lo}–${hi}`;
+
+// part 1
+const ACCS = [START];
+for (const p of PROG) ACCS.push(holds(ACCS[ACCS.length - 1], p) ? apply(ACCS[ACCS.length - 1], p) : ACCS[ACCS.length - 1]);
+console.assert(ACCS[12] === 3545, 'example part 1');
+
+// part 2 in actual values, as day11.py does it
+function backward(prog) {
+  let s = [[START, START]]; const out = [];
+  for (let i = prog.length - 1; i >= 0; i--) {
+    const p = prog[i], nxt = [];
+    const inv = ([lo, hi]) => p.kind === 'add' ? [lo - p.x, hi - p.x] : [p.x - hi, p.x - lo];
+    for (const iv of s) {
+      if (!p.op) { nxt.push(inv(iv)); continue; }
+      const [lo, hi] = iv, [a, b] = inv(iv);
+      if (p.op === '<') { if (a <= p.y - 1) nxt.push([a, Math.min(b, p.y - 1)]); if (hi >= p.y) nxt.push([Math.max(lo, p.y), hi]); }
+      else { if (b >= p.y + 1) nxt.push([Math.max(a, p.y + 1), b]); if (lo <= p.y) nxt.push([lo, Math.min(hi, p.y)]); }
+    }
+    nxt.sort((u, v) => u[0] - v[0]);
+    const m = [];
+    for (const [lo, hi] of nxt) { const t = m[m.length - 1]; if (t && lo <= t[1] + 1) t[1] = Math.max(t[1], hi); else m.push([lo, hi]); }
+    out.push({ i, p, before: s, after: m });
+    s = m;
+  }
+  return out;
+}
+const BACK = backward(PROG);
+const FINAL = BACK[BACK.length - 1].after;
+console.assert(FINAL.reduce((a, [lo, hi]) => a + hi - lo + 1, 0) === 40, 'example part 2');
+
+// part 2 as day11.S does it: stored values and a transform (s, b), actual = s*v + b
+function emulate(prog) {
+  let S = [[START, START]], s = 1, b = 0; const out = [];
+  const lowerBound = (arr, f, key) => { let lo = 0, hi = arr.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid][f] >= key) hi = mid; else lo = mid + 1; } return lo; };
+  for (let i = prog.length - 1; i >= 0; i--) {
+    const p = prog[i], rec = { i, p, s0: s, b0: b, before: S };
+    if (!p.op) {
+      if (p.kind === 'add') b -= p.x; else { s = -s; b = p.x - b; }
+      Object.assign(rec, { s, b, after: S }); out.push(rec); continue;
+    }
+    const rev = p.kind === 'sub' ? 1 : 0;
+    const s2 = rev ? -s : s, b2 = rev ? p.x - b : b - p.x;
+    const beta = s * (b2 - b);
+    const L = p.op === '<' ? p.y - 1 : p.y, m = s === 1 ? L - b : b - L - 1;
+    const klow = (p.op === '>') !== (s === -1);
+    const n = S.length;
+    const A = klow ? [0, lowerBound(S, 0, m + 1)] : (a0 => [a0, n - a0])(lowerBound(S, 1, m + 1));
+    const cR = p.op === '<' ? p.y - 1 : p.y + 1, c = s2 * (cR - b2);
+    const blow = (p.op === '<') !== (s2 === -1);
+    const B = blow ? [0, lowerBound(S, 0, c + 1)] : (b0 => [b0, n - b0])(lowerBound(S, 1, c));
+    const write = (part, isB) => {
+      const src = S.slice(part[0], part[0] + part[1]);
+      if (!isB) return src.map(x => x.slice());
+      return rev ? src.slice().reverse().map(([lo, hi]) => [beta - hi, beta - lo]) : src.map(([lo, hi]) => [lo + beta, hi + beta]);
+    };
+    const low = klow ? write(A, false) : write(B, true), high = klow ? write(B, true) : write(A, false);
+    const rawLow = low.map(x => x.slice()), rawHigh = high.map(x => x.slice());
+    let merged = false;
+    if (low.length) low[low.length - 1][1] = Math.min(low[low.length - 1][1], m);
+    if (high.length) {
+      high[0][0] = Math.max(high[0][0], m + 1);
+      if (low.length && low[low.length - 1][1] + 1 === high[0][0]) { low[low.length - 1][1] = high[0][1]; high.shift(); merged = true; }
+    }
+    S = low.concat(high);
+    Object.assign(rec, { s, b, s2, b2, rev, beta, m, klow, A, B, c, blow, rawLow, rawHigh, low, high, merged, after: S });
+    out.push(rec);
+  }
+  return out;
+}
+const EMU = emulate(PROG);
+console.assert(JSON.stringify(EMU[EMU.length - 1].after.map(([lo, hi]) => { const r = EMU[EMU.length - 1]; return r.s === 1 ? [lo + r.b, hi + r.b] : [r.b - hi, r.b - lo]; }).sort((u, v) => u[0] - v[0])) === JSON.stringify(FINAL), 'stored = actual');
+
+// ---------------------------------------------------------------- anim 1: part 1 on the example
+(function () {
+  const X0 = 44, W = 50, G = 4, Y = 40;
+  function setup(ctx) {
+    ctx.state.R = ctx.cells(ctx.p, { x: X0, y: Y, n: 13, w: W, gap: G, h: 24, vals: [START], font: 10, label: 'acc' });
+    ctx.state.R.set(0, null, 'id');
+    for (let i = 1; i <= 12; i++) ctx.text(ctx.p, X0 + i * (W + G) + W / 2, Y - 8, `${i}`, 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+    ctx.text(ctx.p, X0 + W / 2, Y - 8, 'start', 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+  }
+  const steps = [{ cap: `<b>Item number 2026</b> goes into the accumulator; the twelve instructions of the example run top to bottom.`, lines: [], draw(ctx) {} }];
+  PROG.forEach((p, k) => {
+    const before = ACCS[k], after = ACCS[k + 1], ran = holds(before, p);
+    const what = p.kind === 'add' ? `acc + ${p.x} = ${before} + ${p.x}` : `${p.x} − acc = ${p.x} − ${before}`;
+    const cond = p.op ? ` The condition <code>acc ${esc(p.op)} ${p.y}</code> is ${ran ? 'true' : 'false'} for ${before}, so the instruction ${ran ? 'runs' : 'is skipped'}.` : ' No condition.';
+    steps.push({
+      cap: `<b>${k + 1}: <code>${esc(p.text)}</code>.</b>${cond} ${ran ? `acc = ${what} = <b>${after}</b>.` : `acc stays ${after}.`}`,
+      lines: [k + 1],
+      draw(ctx) {
+        ctx.state.R.set(k + 1, after, ran ? 'res' : 'dim');
+        ctx.text(ctx.g, X0 + (k + 1) * (W + G) + W / 2, Y + 40, p.op ? (ran ? 'ran' : 'skipped') : 'ran', 'note' + (ran ? ' hot' : ''), { 'text-anchor': 'middle', 'font-size': 9 });
+        if (k === 11) ctx.text(ctx.g, X0 + 12 * (W + G) + W / 2, Y + 56, 'part 1', 'lbl b', { 'text-anchor': 'middle', 'font-size': 10 });
+      } });
+  });
+  Anim('a1', { vb: '0 0 760 110', code: LINES, setup, steps, ms: 2000 });
+})();
+
+// ---------------------------------------------------------------- anim 2: the preimages of 2026, last instruction first
+(function () {
+  const X0 = 40, XW = 680, YB = 34, YA = 104, BH = 16;
+  const tickStep = range => [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].find(t => range / t <= 14) || 1000;
+  function axis(ctx, lo, hi, y) {
+    const scale = v => X0 + (v - lo) / (hi - lo) * XW, st = tickStep(hi - lo);
+    ctx.g.appendChild(ctx.el('path', { class: 'arrow', style: 'marker-end:none', d: `M${X0} ${y} L${X0 + XW} ${y}` }));
+    for (let v = Math.ceil(lo / st) * st; v <= hi; v += st) {
+      ctx.g.appendChild(ctx.el('path', { class: 'arrow', style: 'marker-end:none', d: `M${scale(v)} ${y} L${scale(v)} ${y + 4}` }));
+      ctx.text(ctx.g, scale(v), y + 15, `${v}`, 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
+    }
+    return scale;
+  }
+  function bars(ctx, set, y, scale, cls) {
+    const labels = set.length <= 6;
+    for (const [lo, hi] of set) {
+      const x1 = scale(lo - 0.5), x2 = scale(hi + 0.5), w = Math.max(x2 - x1, 3);
+      ctx.g.appendChild(ctx.el('rect', { class: 'bar ' + cls, x: x1, y, width: w, height: BH, rx: 2 }));
+      if (labels) ctx.text(ctx.g, (x1 + x2) / 2, y - 4, span([lo, hi]), 'lbl m', { 'text-anchor': 'middle', 'font-size': 8.5 });
+    }
+  }
+  const bounds = (sets, extra) => { const v = sets.flat(2).concat(extra || []); return [Math.min(...v) - 2, Math.max(...v) + 2]; };
+  function frame(ctx, p, before, after) {
+    ctx.text(ctx.g, X0 - 32, YB + 12, 'after', 'lbl m', { 'font-size': 10 });
+    ctx.text(ctx.g, X0 - 32, YA + 12, 'before', 'lbl m', { 'font-size': 10 });
+    if (!after) { const [lo, hi] = bounds([before]); bars(ctx, before, YA, axis(ctx, lo, hi, YA + BH + 8), 'dim'); return; }
+    if (!p.op) {
+      // the whole set moved far: one axis per row, the map written between them
+      const [l1, h1] = bounds([after]), [l2, h2] = bounds([before]);
+      bars(ctx, after, YB, axis(ctx, l1, h1, YB + BH + 8), 'res');
+      bars(ctx, before, YA, axis(ctx, l2, h2, YA + BH + 8), 'dim');
+      ctx.text(ctx.g, X0 + XW / 2, (YB + YA) / 2 + 12, p.kind === 'add' ? `every value: v → v − ${p.x}` : `every value: v → ${p.x} − v`, 'note hot', { 'text-anchor': 'middle', 'font-size': 10 });
+      return;
+    }
+    const [lo, hi] = bounds([before, after], [p.y]);
+    const scale = axis(ctx, lo, hi, YA + BH + 8);
+    const bx = scale(p.op === '<' ? p.y - 0.5 : p.y + 0.5), ranLeft = p.op === '<';
+    const rx1 = ranLeft ? X0 : bx, rx2 = ranLeft ? bx : X0 + XW;
+    ctx.g.appendChild(ctx.el('rect', { x: rx1, y: YB - 16, width: rx2 - rx1, height: YA + BH + 6 - (YB - 16), fill: 'rgba(240,180,41,.07)' }));
+    ctx.g.appendChild(ctx.el('path', { class: 'arrow hot', style: 'marker-end:none;stroke-dasharray:3 3', d: `M${bx} ${YB - 16} L${bx} ${YA + BH + 8}` }));
+    ctx.text(ctx.g, bx + (ranLeft ? -6 : 6), YB - 18, `Y = ${p.y}`, 'note hot', { 'text-anchor': ranLeft ? 'end' : 'start', 'font-size': 9.5 });
+    const mid = (YB + YA) / 2 + 12;
+    ctx.text(ctx.g, (rx1 + rx2) / 2, mid, `ran (acc ${p.op} ${p.y}): preimages ${p.kind === 'add' ? `v − ${p.x}` : `${p.x} − v`}`, 'note hot', { 'text-anchor': 'middle', 'font-size': 9 });
+    const kx1 = ranLeft ? bx : X0, kx2 = ranLeft ? X0 + XW : bx;
+    ctx.text(ctx.g, (kx1 + kx2) / 2, mid, 'skipped: unchanged', 'note', { 'text-anchor': 'middle', 'font-size': 9 });
+    bars(ctx, before, YA, scale, 'dim');
+    bars(ctx, after, YB, scale, 'res');
+  }
+  const steps = [{ cap: `<b>Start from the end.</b> The accumulator must finish at ${START}, so the set of possible values after the last instruction is {${START}}. Each step asks which values could have preceded it.`,
+    draw(ctx) { frame(ctx, null, [[START, START]], null); } }];
+  BACK.forEach(r => {
+    const p = r.p, map = p.kind === 'add' ? `v → v − ${p.x}` : `v → ${p.x} − v`;
+    const n = r.after.reduce((a, [l, h]) => a + h - l + 1, 0), tail = `${r.after.length} interval${r.after.length === 1 ? '' : 's'}, ${n} value${n === 1 ? '' : 's'}.`;
+    let cap;
+    if (!p.op) cap = `<b>Instruction ${r.i + 1}: <code>${esc(p.text)}</code>.</b> Unconditional, so every value went through it: the whole set is ${p.kind === 'add' ? 'shifted' : 'reflected'} by the inverse map ${map}. The two rows have their own axes; the set's shape is unchanged${p.kind === 'sub' ? ', mirrored' : ''}. ${tail}`;
+    else cap = `<b>Instruction ${r.i + 1}: <code>${esc(p.text)}</code>.</b> A value ${p.op === '<' ? 'below' : 'above'} ${p.y} ran it, so on that side the preimages ${map} of the set count; a value on the other side skipped it and is its own preimage. Each side is clipped to its half-line, and the two never interleave. ${tail}`;
+    if (r.i === 0) cap += ` <b>These are the 40 starting values of the example</b>: ${FINAL.map(span).join(', ')}.`;
+    steps.push({ cap, draw(ctx) { frame(ctx, p, r.before, r.after); } });
+  });
+  Anim('a2', { vb: '0 0 760 150', steps, ms: 3200 });
+})();
+
+// ---------------------------------------------------------------- anim 3: stored values, the transform and one conditional step
+(function () {
+  const CODE = [
+    "# unconditional, backwards: only the transform changes",
+    "        sub     r12, rdx                 # add X:  b -= X",
+    "        neg     rbx                      # X - acc: s = -s",
+    "        sub     rdx, r12                 #          b = X - b",
+    "",
+    "# conditional: T' = f^-1 o T, g = T^-1 o T'",
+    "        mov     r8, rbx                  # s' = s   (add)",
+    "        sub     r9, rdx                  # b' = b - X",
+    "        neg     r8                       # s' = -s  (sub)",
+    "        sub     r9, r12                  # b' = X - b",
+    "        cmovs   r10, rdx                 # beta = s*(b' - b)",
+    "        cmovns  rdx, r11                 # m: last stored value",
+    "                                         #    of the low side",
+    "# A = S on the skipped side: a prefix or a suffix",
+    "        call    lower_bound              # lo >= m+1 / hi >= m+1",
+    "# B = S whose preimage T'(v) is on the ran side",
+    "        call    lower_bound              # lo >= c+1 / hi >= c",
+    "",
+    "# write_part, in order: v -> v + beta",
+    "1:      vmovdqu ymm0, [r8]",
+    "        vpaddq  ymm0, ymm0, ymm15",
+    "        vmovdqu [rdi], ymm0",
+    "# write_part, reversed: (lo,hi) -> (beta-hi, beta-lo)",
+    "1:      vmovdqu ymm0, [r8 - 16]          # (loA hiA loB hiB)",
+    "        vpermq  ymm0, ymm0, 0x1b         # (hiB loB hiA loA)",
+    "        vpsubq  ymm0, ymm15, ymm0",
+    "        vmovdqu [rdi], ymm0",
+    "",
+    "# the junction",
+    "        cmovg   r9, rdx                  # low's last hi = min(hi, m)",
+    "        cmovl   rax, r9                  # high's first lo = max(lo, m+1)",
+    "        dec     r10                      # touching: merge",
+    "        xchg    r13, r15                 # swap the buffers",
+    "",
+    "# the answer: sum(hi) - sum(lo) + n",
+    "        vpaddq  ymm0, ymm0, [r8]",
+  ];
+  const X0 = 58, W = 66, G = 4, YT = 18, YC = 66, YV = 104, YO = 162;
+  // instructions 6, 5, 4, 3 (1-based) in the order the backward pass meets them
+  const recs = EMU.filter(r => r.i >= 2 && r.i <= 5).sort((u, v) => v.i - u.i);
+  const act = (s, b, [lo, hi]) => s === 1 ? [lo + b, hi + b] : [b - hi, b - lo];
+  const row = (ctx, y, label, set, cls) => { const c = ctx.cells(ctx.p, { x: X0, y, n: set.length, w: W, gap: G, h: 24, vals: set.map(span), font: 9, label }); if (cls) c.cls(cls); return c; };
+  // Every step redraws the whole picture from its record: T, the current buffer, the actual values.
+  function scene(ctx, s, b, set, buf, tcls, actualSet) {
+    ctx.p.replaceChildren();
+    const t = ctx.cells(ctx.p, { x: X0, y: YT, n: 2, w: W, gap: G, h: 24, vals: [`s = ${s}`, `b = ${b}`], font: 9.5, label: 'T' });
+    t.cls(tcls || 'msk');
+    ctx.text(ctx.p, X0 + 2 * (W + G) + 6, YT + 16, 'actual = s · stored + b', 'lbl', { 'font-size': 10 });
+    const cur = row(ctx, YC, `buf ${buf}`, set);
+    row(ctx, YV, 'actual', (actualSet || set).map(iv => act(s, b, iv)), 'dim');
+    ctx.text(ctx.p, X0 - 8, YO + 16, `buf ${1 - buf}`, 'lbl m', { 'text-anchor': 'end' });
+    return cur;
+  }
+  const first = recs[0];
+  const steps = [{ cap: `<b>Stored, not actual.</b> After instructions 12 to 7 the set is {2380, 2383–2384, 2389–2390, 2393}, but the buffer holds ${first.before.map(span).join(', ')} with T = (s = ${first.s0}, b = ${first.b0}): the actual values are s·v + b. Unconditional instructions will only change T.`,
+    lines: [], draw(ctx) { scene(ctx, first.s0, first.b0, first.before, 0); } }];
+  let buf = 0;
+  recs.forEach(r => {
+    const p = r.p, B0 = buf;
+    if (!p.op) {
+      steps.push({ cap: `<b>Instruction ${r.i + 1}: <code>${esc(p.text)}</code>, unconditional.</b> Backwards it is ${p.kind === 'add' ? `v → v − ${p.x}, so b ← b − ${p.x}` : `v → ${p.x} − v, so s ← −s and b ← ${p.x} − b`}: T becomes (${r.s}, ${r.b}). The array is not touched; the actual values are the set the previous animation shows at this step.`,
+        lines: p.kind === 'add' ? [2] : [3, 4],
+        draw(ctx) { scene(ctx, r.s, r.b, r.after, B0, 'hot'); } });
+      return;
+    }
+    const nA = r.A[1], nB = r.B[1], overlap = nA + nB > r.before.length;
+    const aIdx = i => i >= r.A[0] && i < r.A[0] + nA, bIdx = i => i >= r.B[0] && i < r.B[0] + nB;
+    const mark = (cur, withB) => { for (let i = 0; i < r.before.length; i++) cur.set(i, null, withB && bIdx(i) ? (aIdx(i) ? 'msk' : 'hot') : aIdx(i) ? 'id' : ''); };
+    steps.push({ cap: `<b>Instruction ${r.i + 1}: <code>${esc(p.text)}</code>, conditional.</b> With T = (${r.s0}, ${r.b0}) the boundary at Y = ${p.y} falls between stored values m = ${r.m} and ${r.m + 1}, and the skipped side is the stored-${r.klow ? 'low' : 'high'} side. A, the intervals of S on it, is the ${r.klow ? 'prefix' : 'suffix'} one binary search finds: indices ${r.A[0]}…${r.A[0] + nA - 1} (${nA} of ${r.before.length}).`,
+      lines: [12, 13, 14, 15],
+      draw(ctx) { const cur = scene(ctx, r.s0, r.b0, r.before, B0); mark(cur, false); ctx.text(ctx.g, X0 + r.A[0] * (W + G), YC - 6, 'A: skipped the instruction, copied as is', 'note', { 'font-size': 9.5 }); } });
+    steps.push({ cap: `<b>B, the intervals whose preimage ran the instruction.</b> The preimage transform is T′ = (${r.s2}, ${r.b2}); the ran side in stored values is v ${r.blow ? '≤' : '≥'} ${r.c}, so B is indices ${r.B[0]}…${r.B[0] + nB - 1} (${nB} of ${r.before.length})${overlap ? ', overlapping A: an interval that straddles Y contributes to both sides' : ''}. In the new array B's stored values become g(v) = ${r.rev ? `${r.beta} − v, which also reverses their order` : `v ${r.beta < 0 ? '−' : '+'} ${Math.abs(r.beta)}`}.`,
+      lines: [6, 7, 8, 9, 10, 11, 16, 17],
+      draw(ctx) { const cur = scene(ctx, r.s0, r.b0, r.before, B0); mark(cur, true); ctx.text(ctx.g, X0 + r.B[0] * (W + G), YC - 6, `B: ran it, copied through g${overlap ? ' (violet: in both)' : ''}`, 'note hot', { 'font-size': 9.5 }); } });
+    const lowIsA = r.klow, nlow = r.rawLow.length, raw = r.rawLow.concat(r.rawHigh);
+    const partCls = i => (i < nlow) === lowIsA ? 'id' : 'hot';
+    steps.push({ cap: `<b>Write the low part into the other buffer:</b> ${lowIsA ? `A unchanged, ${nlow} interval${nlow === 1 ? '' : 's'}` : `B through g, ${nlow} interval${nlow === 1 ? '' : 's'}, ${r.rev ? `<code>vpermq 0x1B</code> reversing two intervals at a time and <code>vpsubq</code> from ${r.beta}` : `<code>vpaddq</code> of ${r.beta}`}`}. Two intervals per <code>ymm</code>; an odd one goes through <code>xmm</code>.`,
+      lines: lowIsA || !r.rev ? [19, 20, 21, 22] : [23, 24, 25, 26, 27],
+      draw(ctx) { const cur = scene(ctx, r.s0, r.b0, r.before, B0); mark(cur, true); const o = row(ctx, YO, `buf ${1 - B0}`, raw); for (let i = 0; i < raw.length; i++) o.set(i, i < nlow ? null : '', i < nlow ? partCls(i) : 'hide'); } });
+    const notes = [];
+    const lowLast = r.rawLow[r.rawLow.length - 1], highFirst = r.rawHigh[0];
+    if (lowLast && lowLast[1] > r.m) notes.push(`the low part's last hi is clipped from ${lowLast[1]} to m = ${r.m}`);
+    if (highFirst && highFirst[0] < r.m + 1) notes.push(`the high part's first lo is clipped from ${highFirst[0]} to m + 1 = ${r.m + 1}`);
+    if (r.merged) notes.push(`the two ends then touch, so the high part is written one slot earlier and the two intervals merge into ${span(r.low[r.low.length - 1])}`);
+    steps.push({ cap: `<b>Write the high part after it</b> (${lowIsA ? 'B through g' : 'A unchanged'}, ${r.rawHigh.length} interval${r.rawHigh.length === 1 ? '' : 's'}), then fix the junction: ${notes.length ? notes.join('; ') : 'nothing straddles Y, so there is nothing to clip'}. The buffers swap and T stays (${r.s0}, ${r.b0}). ${r.after.length} intervals.`,
+      lines: [29, 30, 31, 32, 33],
+      draw(ctx) {
+        const cur = scene(ctx, r.s0, r.b0, r.before, B0, null, r.after); mark(cur, true); cur.g.setAttribute('class', 'cells fade');
+        const o = row(ctx, YO, `buf ${1 - B0}`, raw);
+        const fin = r.after, jl = r.low.length - 1;          // the junction: low's last and high's first
+        for (let i = 0; i < raw.length; i++) {
+          if (i >= fin.length) { o.set(i, '', 'hide'); continue; }
+          o.set(i, span(fin[i]), i === jl || (i === jl + 1 && !r.merged) ? 'res' : (i <= jl) === lowIsA ? 'id' : 'hot');
+        }
+        ctx.text(ctx.g, X0 + Math.min(raw.length, 10) * (W + G) + 6, YO + 16, '← current', 'note hot', { 'font-size': 10 });
+      } });
+    buf = 1 - buf;
+    const B1 = buf;
+    steps.push({ cap: `<b>After the swap</b> the new array is the current one, with its actual values ${r.after.length <= 5 ? r.after.map(iv => span(act(r.s0, r.b0, iv))).join(', ') : 'as in the previous animation'}; the old buffer is free for the next conditional step.`, lines: [],
+      draw(ctx) { scene(ctx, r.s0, r.b0, r.after, B1); } });
+  });
+  steps.push({ cap: `<b>And so on to instruction 1.</b> On the example the array ends with 19 intervals; the answer is the sum of hi − lo + 1 over them, computed as (sum of all hi) − (sum of all lo) + n with <code>vpaddq</code> over the array: 40. On the puzzle input the same loop ends with 116 968 intervals holding 142 616 960 451 768 values.`, lines: [35, 36], draw(ctx) {} });
+  Anim('a3', { vb: '0 0 760 200', code: CODE, setup() {}, steps, ms: 3600 });
+})();
+</script>
+<style>svg .bar.dim { fill: var(--bg3); stroke: var(--fg3); } svg .bar.res { fill: rgba(79,209,197,.35); stroke: var(--acc2); } svg .bar { stroke-width: 1; }</style>
+</body>
+</html>

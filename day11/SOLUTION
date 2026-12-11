@@ -1,0 +1,7 @@
+day     = 11
+input   = day11.in
+shared  = libday11.so
+python  = day11.py
+requires = x86-64 with AVX2
+answer1 = 13651832
+answer2 = 142616960451768
