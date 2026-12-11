@@ -1,0 +1,6 @@
+day     = 9
+input   = day09.in
+shared  = libday09.so
+python  = day09.py
+answer1 = 7984704548
+answer2 = 8771038389

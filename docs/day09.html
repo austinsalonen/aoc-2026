@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 9: Peaceful Parlor, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day06.html">Day 6</a><a href="day07.html">Day 7</a><a href="day08.html">Day 8</a><a class="cur" href="day09.html">Day 9</a></nav>
+</div></header>
+<main>
+<h1>Day 9: Peaceful Parlor <small>a single-loop puzzle on a 140 × 140 board: cells become edge bytes, the degree rule becomes vector sweeps, and the one global rule becomes a walk along the chains. 56 µs.</small></h1>
+<p><span class="pill a">day09.S</span><span class="pill t">AVX2</span><span class="pill t">BMI2</span><span class="pill t">no libc</span><span class="pill">1100 lines</span></p>
+
+<p class="lede">A board of traces: the six pipe pieces <code>| - F 7 L J</code>, holes <code>#</code>, and <code>.</code> where the piece is unknown. Part 1 asks for the pieces that follow from their neighbours alone. Part 2 asks for the whole board, given that every non-hole cell lies on one closed loop. Printing a piece costs time[piece] × (1 + row + 1000 col), and the answer is the total.
+The Python reference propagates constraints over cells, then over edges with a union-find for the loop rule. The assembly keeps the edge view but changes the work: the local rule runs as 32-cell vector sweeps until almost nothing moves, and the loop rule, which is the only non-local thing in the puzzle, is served by one walk along the partial chains with five chains in flight.</p>
+
+<h2>1. A cell is a byte: four edges, each ON, OFF or unknown</h2>
+<p>A piece is just the pair of edges it connects: <code>F</code> is right + down, <code>|</code> is up + down. So forget the pieces and reason about edges. Every cell has four, and on the loop exactly two of them are live. The cell's byte holds the edges known to be ON in bits 0-3 (up, right, down, left) and those known to be OFF in bits 4-7. Nothing set is unknown; both set is a contradiction. A hole is <code>0xf0</code>, four edges off, and so is the one-cell border around the board, which removes every edge case from the loops. A parsed piece is written as its two OFF bits only: its two ON edges are decided by the same rule as everything else a moment later, so they go through the same bookkeeping.</p>
+<p>Every edge is stored twice, once in each of its cells, and the rule that keeps the two copies equal is a <em>gather</em>: the cell below's up bits (0 and 4) are my down bits (2 and 6), so take its byte, mask <code>0x11</code>, shift up two. The same for the other three sides with their own masks and shifts. Four loads, four ANDs, four shifts, four ORs, for 32 cells.</p>
+<div id="a1"></div>
+
+<h2>2. The degree rule, 32 cells at a time</h2>
+<p>The degree rule is the whole of part 1: two ON edges known, the other two are OFF; two OFF edges known, the other two are ON; an overlap, three ON or three OFF is a contradiction. In the worklist version it is a 256-byte table indexed by the cell byte. In the sweep it is nibble arithmetic: split the byte into its ON and OFF nibbles, popcount each with a <code>vpshufb</code>, compare against 2, and mask the undecided bits into the right nibble.</p>
+<p>A sweep gathers and applies the rule to every chunk of 32 cells in place. Rows are processed red-black (odd rows, then even) one chunk column at a time, so that no load reads a store from the previous few iterations: an unaligned 32-byte load of a 32-byte store at a different offset cannot be forwarded and waits for the store to commit. Chunks whose 32 cells are all decided are flagged and skipped from then on. On the puzzle input 65% of the edges are decided in the first sweep and 86% after two; after six, under 256 cells change in a sweep and the few remaining deductions move to a scalar worklist, where deciding an edge pushes the neighbour only if the table then has something to say about it. One last pass over every chunk gathers what the final sweep decided, seeds the worklist and sees any contradiction, including in skipped chunks.</p>
+<div id="a2"></div>
+
+<h2>3. The one global rule: a walk along the chains</h2>
+<p>Part 2 adds a single rule: an undecided edge whose two cells are already the two ends of one chain would close a loop early, so it is OFF (unless it is the very last edge). To apply it, every chain end has to know its other end. The worklist maintains this in O(1) per edge with <code>other[]</code>: when an edge joins two chains, the two far ends are looked up and pointed at each other, and if they are adjacent across an undecided edge that edge goes OFF. But the sweeps of part 1 decided 17 859 edges without any of this bookkeeping, so <code>other[]</code> is built once, afterwards, by walking every chain from one end to the other.</p>
+<p>A step along a chain is a dependent load: the byte of the current cell says which way to go next. 862 chains, 17 859 steps, about 13 cycles each if walked one at a time. So five chains are walked in lockstep, their load chains overlapping; the registers hold (cell, previous cell) for each slot and the step is <em>next = 2·cell + sum[ON nibble] − previous</em>, where sum is a 16-entry table of the two edges' index steps added together: the step not arrived by, and the cell itself at an end. The ends come from a vector scan (popcount of the ON nibble equals 1), the walk marks every end it takes or reaches, and when two slots happen to walk the same chain from both ends only the walk from the smaller index counts its steps, so that the steps add up to every live edge on the board, which is the check that no loop closed early.</p>
+<p>Then the ends of every chain are checked once, the worklist drains with the loop rule on, and on both examples and the puzzle input that is the whole solution: nothing is left to guess. A guess-and-snapshot fallback exists (first unknown edge in row-major order, ON first, 32 levels) and is exercised by the fuzz test with extra cells hidden, where it agrees with the Python search, but it never runs on the puzzle.</p>
+<div id="a3"></div>
+
+<h2>Where the time goes</h2>
+<p>Tight-loop timing of the solve with the code cut off after each phase (best of 3000); the harness's best of 5001 for the whole solve is 55.7 µs.</p>
+<table class="t">
+<tr><th>Phase</th><th>What</th><th class="num">µs</th></tr>
+<tr><td>parse</td><td>140 lines, 32 cells per <code>vpshufb</code>; the character's low nibble xor its high nibble indexes the table</td><td class="num">4</td></tr>
+<tr><td>sweeps</td><td>six red-black sweeps of gather + degree rule, settled chunks skipped</td><td class="num">17</td></tr>
+<tr><td>worklist</td><td>the final gather pass and the last few hundred deductions</td><td class="num">4</td></tr>
+<tr><td>score</td><td>part 1: <code>vpshufb</code> time table, three <code>vpmaddwd</code> sums</td><td class="num">1</td></tr>
+<tr><td>chains</td><td>ends by vector scan, live edges by vector popcount, five-slot walk</td><td class="num">22</td></tr>
+<tr><td>loop rule</td><td>end checks, the worklist with <code>other[]</code> live, part 2 score</td><td class="num">8</td></tr>
+</table>
+<p>The first version ran the whole of part 1 on the worklist: 320 µs, about 27 cycles per decided edge, because each pop reads the cell index the previous iteration had just pushed and the degree rule's loads then hang off it. Sweeps replaced that with 2.7 µs per pass over the board. The single-slot chain walk then took 70 µs on its own; the five-slot walk with the sum trick is a third of that, bounded now by its loads (four per step) rather than their latency.</p>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>Edges, not pieces.</strong> Six piece candidates per cell become eight bits, the consistency between neighbours becomes a shift and a mask, and the degree rule becomes popcounts.</li>
+<li><strong>Vector sweeps for the local rule, a worklist for the tail.</strong> The first two sweeps decide 86% of the edges in 5 µs; a worklist would spend 27 cycles on each. The worklist only sees the last few hundred deductions, where its selectivity wins.</li>
+<li><strong>Order the sweep for store forwarding.</strong> Red-black rows, one chunk column at a time: every load reads data stored at least 70 iterations ago. The naive row order stalled on the row above's fresh store at every chunk.</li>
+<li><strong>Rebuild the global state once, in parallel.</strong> <code>other[]</code> is not maintained through 17 859 sweep decisions; it is built by one walk afterwards, with five independent chains in flight to hide the load latency, and a step that is one table lookup and two adds.</li>
+<li><strong>Holes and borders are just bytes.</strong> <code>0xf0</code> gathers as "all off" into its neighbours, parses with the same table, scores as zero and never enters the worklist. No loop has a bounds check.</li>
+<li><strong>Let the test do the accounting.</strong> The walk counts the steps of every chain; if they do not add up to the live edges a loop closed early, which is the contradiction the Python finds with a union-find.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script>
+// The puzzle's small example, and the algorithm of day09.S in JavaScript: the same bytes,
+// the same gather, the same degree table, the same chains.
+const EX = ['F-7#F7', 'L.....', 'F..JF.', 'L..7..', 'F.....', 'L-J#LJ'];
+const W = 6, H = 6, S = W + 2;                       // the assembly's stride is 256; any works
+const OFFB = { '|': 0xA0, '-': 0x50, 'F': 0x90, '7': 0x30, 'L': 0xC0, 'J': 0x60 };
+const PIECE = { 5: '|', 10: '-', 6: 'F', 12: '7', 3: 'L', 9: 'J' };
+const TIME = { '|': 2, '-': 3, 'F': 5, '7': 7, 'L': 11, 'J': 13 };
+const DELTA = [-S, 1, S, -1];
+const pc = v => v.toString(2).split('1').length - 1;
+const TABLE = [];
+for (let b = 0; b < 256; b++) {
+  const on = b & 15, off = b >> 4;
+  if (on & off || pc(on) > 2 || pc(off) > 2) TABLE.push(0xff);
+  else if (pc(on) === 2) TABLE.push((~(on | off) & 15) << 4);
+  else if (pc(off) === 2) TABLE.push(~(on | off) & 15);
+  else TABLE.push(0);
+}
+function parse() {
+  const c = new Uint8Array(S * (H + 2)).fill(0xf0);
+  for (let r = 0; r < H; r++) for (let k = 0; k < W; k++) {
+    const ch = EX[r][k]; c[(r + 1) * S + k + 1] = ch === '#' ? 0xf0 : (OFFB[ch] || 0);
+  }
+  return c;
+}
+const real = []; for (let r = 1; r <= H; r++) for (let k = 1; k <= W; k++) if (EX[r - 1][k - 1] !== '#') real.push(r * S + k);
+const N = real.length;
+const gather = (c, i) => ((c[i + S] & 0x11) << 2) | ((c[i - S] & 0x44) >> 2) | ((c[i + 1] & 0x88) >> 2) | ((c[i - 1] & 0x22) << 2);
+function sweep(c) {                                    // in place, row-major; returns the cells that changed
+  const changed = [];
+  for (const i of real) {
+    const b1 = c[i] | gather(c, i), t = TABLE[b1];
+    console.assert(t !== 0xff, 'contradiction');
+    const b2 = b1 | t;
+    if (b2 !== c[i]) { c[i] = b2; changed.push(i); }
+  }
+  return changed;
+}
+function mirrorAll(c) { for (const i of real) c[i] |= gather(c, i); }
+function score(c) {
+  let s = 0;
+  for (const i of real) { const p = PIECE[c[i] & 15]; if (p) s += TIME[p] * (1 + (i / S | 0) - 1 + 1000 * (i % S - 1)); }
+  return s;
+}
+function chains(c) {                                   // ends -> other end, by walking (the asm's sum trick)
+  const SUM = []; for (let on = 0; on < 16; on++) { let s = 0; for (let d = 0; d < 4; d++) if (on >> d & 1) s += DELTA[d]; SUM.push(s); }
+  const other = {}, paths = [];
+  const ends = real.filter(i => pc(c[i] & 15) === 1);
+  for (const a of ends) {
+    if (a in other) continue;
+    let prev = a, cur = a; const path = [a];
+    for (;;) { const nxt = 2 * cur + SUM[c[cur] & 15] - prev; if (nxt === cur) break; prev = cur; cur = nxt; path.push(cur); }
+    other[a] = cur; other[cur] = a; paths.push(path);
+  }
+  return { other, paths, ends };
+}
+const live = c => real.reduce((s, i) => s + pc(c[i] & 15), 0) / 2;
+function loopRule(c, ch) {                             // the ends of a chain adjacent across an undecided edge: OFF
+  const hits = [];
+  for (const p of ch.paths) {
+    const a = p[0], b = p[p.length - 1], d = b - a, dir = d === 1 ? 1 : d === -1 ? 3 : d === S ? 2 : d === -S ? 0 : -1;
+    if (dir < 0 || live(c) + 1 === N) continue;
+    if (((c[a] | c[a] >> 4) >> dir) & 1) continue;
+    c[a] |= 1 << (dir + 4); c[b] |= 1 << ((dir ^ 2) + 4); hits.push([a, b]);
+  }
+  return hits;
+}
+// ---- run it: part 1 by sweeps, part 2 by the loop rule + degree rule to the fixed point
+const snaps = [];
+let C = parse();
+snaps.push({ cells: C.slice(), changed: [], cap: 'parsed' });
+for (;;) { const ch = sweep(C); snaps.push({ cells: C.slice(), changed: ch, cap: 'sweep' }); if (!ch.length) break; }
+const PART1 = score(C);
+const p2 = [];                                         // [{cells, chains, hits}]
+let CH = chains(C);
+p2.push({ cells: C.slice(), ch: CH, hits: [] });
+while (live(C) < N) {
+  const hits = loopRule(C, CH);
+  console.assert(hits.length, 'the example needs no guess');
+  while (sweep(C).length) {}
+  CH = chains(C);
+  p2.push({ cells: C.slice(), ch: CH, hits });
+}
+const PART2 = score(C);
+console.assert(PART1 === 290521 && PART2 === 662985, 'example answers', PART1, PART2);
+
+// ---- drawing
+const CS = 44, X0 = 60, Y0 = 36;
+const cx = i => X0 + (i % S - 1) * CS, cy = i => Y0 + ((i / S | 0) - 1) * CS;
+function drawGrid(ctx, g, c, opt = {}) {
+  const hot = new Set(opt.hot || []), ends = new Set(opt.ends || []);
+  for (let k = 0; k < W; k++) ctx.text(g, X0 + k * CS + CS / 2, Y0 - 10, String(k), 'note', { 'text-anchor': 'middle' });
+  for (let r = 0; r < H; r++) ctx.text(g, X0 - 12, Y0 + r * CS + CS / 2 + 4, String(r), 'note', { 'text-anchor': 'end' });
+  for (let r = 1; r <= H; r++) for (let k = 1; k <= W; k++) {
+    const i = r * S + k, x = cx(i), y = cy(i), hole = EX[r - 1][k - 1] === '#';
+    const rect = ctx.el('rect', { x: x + 1, y: y + 1, width: CS - 2, height: CS - 2, rx: 4,
+      fill: hole ? 'var(--line)' : hot.has(i) ? 'rgba(240,180,41,.18)' : 'var(--bg2)',
+      stroke: hot.has(i) ? 'var(--acc)' : ends.has(i) ? 'var(--acc4)' : 'var(--line)', 'stroke-width': hot.has(i) || ends.has(i) ? 2 : 1 });
+    g.appendChild(rect);
+    if (hole) continue;
+    const b = c[i], on = b & 15, off = b >> 4;
+    for (let d = 0; d < 4; d++) {
+      const [dx, dy] = [[0, -1], [1, 0], [0, 1], [-1, 0]][d];
+      const mx = x + CS / 2, my = y + CS / 2, ex = mx + dx * CS / 2, ey = my + dy * CS / 2;
+      if (on >> d & 1) g.appendChild(ctx.el('path', { d: `M${mx} ${my} L${ex} ${ey}`, stroke: 'var(--acc2)', 'stroke-width': 5, 'stroke-linecap': 'round', fill: 'none' }));
+      else if (!(off >> d & 1)) g.appendChild(ctx.el('path', { d: `M${mx} ${my} L${ex} ${ey}`, stroke: 'var(--fg3)', 'stroke-width': 1.2, 'stroke-dasharray': '2 3', fill: 'none', opacity: .7 }));
+    }
+    const given = EX[r - 1][k - 1];
+    if (given !== '.') ctx.text(g, x + 5, y + 12, given, 'note', { 'font-size': 10, fill: 'var(--fg2)' });
+    else if (PIECE[on] && pc(on) === 2) ctx.text(g, x + 5, y + 12, PIECE[on], 'note', { 'font-size': 10, fill: 'var(--acc2)' });
+    if (opt.bytes) ctx.text(g, x + CS - 4, y + CS - 5, hex(b).slice(2), 'note', { 'font-size': 9, 'text-anchor': 'end', fill: hot.has(i) ? 'var(--acc)' : 'var(--fg3)' });
+  }
+}
+function drawByte(ctx, g, x, y, b, label) {
+  ctx.text(g, x, y - 8, label, 'lbl m');
+  const names = ['U', 'R', 'D', 'L'];
+  const on = ctx.cells(g, { x, y, n: 4, w: 26, h: 22, vals: names.map((n, d) => b >> d & 1), font: 11 });
+  names.forEach((n, d) => on.set(d, null, b >> d & 1 ? 'one' : 'zero'));
+  const off = ctx.cells(g, { x: x + 130, y, n: 4, w: 26, h: 22, vals: names.map((n, d) => b >> (d + 4) & 1), font: 11 });
+  names.forEach((n, d) => off.set(d, null, b >> (d + 4) & 1 ? 'one' : 'zero'));
+  ctx.text(g, x + 56, y + 36, 'ON  bits 0-3', 'note', { 'text-anchor': 'middle' });
+  ctx.text(g, x + 186, y + 36, 'OFF  bits 4-7', 'note', { 'text-anchor': 'middle' });
+  names.forEach((n, d) => { ctx.text(g, x + d * 28 + 13, y + 50, n, 'note', { 'text-anchor': 'middle' }); ctx.text(g, x + 130 + d * 28 + 13, y + 50, n, 'note', { 'text-anchor': 'middle' }); });
+  ctx.text(g, x + 262, y + 15, hex(b), 'lbl m b', { fill: 'var(--acc)' });
+}
+
+// ---------------------------------------------------------------- anim 1: the byte and the gather
+(function () {
+  const C0 = parse();
+  const PX = 360;
+  const I = (r, k) => (r + 1) * S + k + 1;
+  const steps = [
+    { cap: '<b>The example, parsed.</b> Dotted lines are undecided edges. A piece is written as its two <em>OFF</em> bits only (<code>F</code> at (0,0): up and left off); holes and the border are <code>0xf0</code>.', lines: [], draw(ctx) { drawGrid(ctx, ctx.g, C0, { bytes: true }); drawByte(ctx, ctx.g, PX, 60, C0[I(0, 0)], 'cell (0,0), the F: 0x90'); drawByte(ctx, ctx.g, PX, 150, C0[I(1, 1)], 'cell (1,1), a dot: nothing known'); drawByte(ctx, ctx.g, PX, 240, 0xf0, 'the hole at (0,3), and the border'); } },
+    { cap: '<b>Gather from below.</b> Cell (1,1) takes the byte of (2,1), masks <code>0x11</code> (its up bits, 0 and 4) and shifts up two: they are (1,1)\'s down bits, 2 and 6. (2,1) is a dot too, so nothing yet.', lines: [1, 2, 3], draw(ctx) { drawGrid(ctx, ctx.g, C0, { hot: [I(1, 1), I(2, 1)], bytes: true }); drawByte(ctx, ctx.g, PX, 60, C0[I(2, 1)], 'below (2,1)'); drawByte(ctx, ctx.g, PX, 150, (C0[I(2, 1)] & 0x11) << 2, '& 0x11, << 2  (into bits 2 and 6)'); } },
+    { cap: '<b>Gather from the left.</b> (1,0) is the <code>L</code>, byte <code>0xc0</code>: down and left off, up and right not yet decided. Its right bits (1, 5) are (1,1)\'s left bits (3, 7): mask <code>0x22</code>, shift up two. Still nothing: the L\'s right edge is undecided until the rule runs on it.', lines: [10, 11, 12, 13], draw(ctx) { drawGrid(ctx, ctx.g, C0, { hot: [I(1, 1), I(1, 0)], bytes: true }); drawByte(ctx, ctx.g, PX, 60, C0[I(1, 0)], 'left (1,0), the L'); drawByte(ctx, ctx.g, PX, 150, (C0[I(1, 0)] & 0x22) << 2, '& 0x22, << 2  (into bits 3 and 7)'); } },
+    { cap: '<b>Gather from above and from the right</b> complete the mirror. (0,1) is the <code>-</code>: up and down off, so (1,1)\'s up edge is off (bit 4). (1,2) is a dot. Result: (1,1) = <code>0x10</code>. The border and holes feed the same shifts: (1,0) gets left-off from the border without any special case.', lines: [4, 5, 6, 7, 8, 9], draw(ctx) { drawGrid(ctx, ctx.g, C0, { hot: [I(1, 1), I(0, 1), I(1, 2)], bytes: true }); drawByte(ctx, ctx.g, PX, 60, C0[I(0, 1)], 'above (0,1), the -'); drawByte(ctx, ctx.g, PX, 150, (C0[I(0, 1)] & 0x44) >> 2, '& 0x44, >> 2  (into bits 0 and 4)'); drawByte(ctx, ctx.g, PX, 240, C0[I(1, 1)] | gather(C0, I(1, 1)), 'cell (1,1) after the gather'); } },
+  ];
+  const CODE = [
+    "        vmovdqu ymm1, [p + 256]       # below",
+    "        vpand   ymm1, ymm1, 0x11      # its up bits 0,4",
+    "        vpsllw  ymm1, ymm1, 2         # -> our down bits 2,6",
+    "        vmovdqu ymm3, [p - 256]       # above",
+    "        vpand   ymm3, ymm3, 0x44      # its down bits 2,6",
+    "        vpsrlw  ymm3, ymm3, 2         # -> our up bits 0,4",
+    "        vpor    ymm1, ymm1, ymm3",
+    "        vmovdqu ymm3, [p + 1]         # right",
+    "        vpand   ymm3, ymm3, 0x88      # its left bits 3,7",
+    "        vpsrlw  ymm3, ymm3, 2         # -> our right bits 1,5",
+    "        vpor    ymm1, ymm1, ymm3",
+    "        vmovdqu ymm3, [p - 1]         # left",
+    "        vpand   ymm3, ymm3, 0x22      # its right bits 1,5",
+    "        vpsllw  ymm3, ymm3, 2         # -> our left bits 3,7",
+    "        vpor    ymm1, ymm1, ymm3",
+    "        vpor    ymm1, ymm1, ymm0      # with the cell's own bits",
+  ];
+  Anim('a1', { vb: '0 0 680 310', code: CODE, steps, ms: 3600 });
+})();
+
+// ---------------------------------------------------------------- anim 2: sweeps of the degree rule
+(function () {
+  const CODE = [
+    "        vpand   ymm3, ymm1, 0x0f      # ON nibble",
+    "        vpsrlw  ymm4, ymm1, 4",
+    "        vpand   ymm4, ymm4, 0x0f      # OFF nibble",
+    "        vpand   ymm5, ymm3, ymm4      # both: contradiction",
+    "        vpor    ymm2, ymm3, ymm4",
+    "        vpxor   ymm2, ymm2, 0x0f      # the undecided edges",
+    "        vpshufb ymm3, popcnt, ymm3    # how many ON",
+    "        vpshufb ymm4, popcnt, ymm4    # how many OFF",
+    "        vpcmpgtb ymm6, ymm3, 2        # three ON",
+    "        vpor    ymm5, ymm5, ymm6",
+    "        vpcmpgtb ymm6, ymm4, 2        # three OFF",
+    "        vpor    ymm5, ymm5, ymm6",
+    "        vpcmpeqb ymm3, ymm3, 2        # two ON: the rest go OFF",
+    "        vpcmpeqb ymm4, ymm4, 2        # two OFF: the rest go ON",
+    "        vpand   ymm4, ymm4, ymm2",
+    "        vpsllw  ymm2, ymm2, 4",
+    "        vpand   ymm2, ymm2, 0xf0",
+    "        vpand   ymm2, ymm2, ymm3",
+    "        vpor    ymm2, ymm2, ymm4      # the bits to add",
+    "        vpcmpeqb ymm6, ymm1, 0xf0     # holes are not contradictions",
+    "        vpandn  ymm5, ymm6, ymm5",
+    "        vpor    ymm7, ymm7, ymm5      # remembered, checked once",
+    "        vpor    ymm2, ymm2, ymm1",
+    "        vmovdqu [p], ymm2",
+    "        vpcmpeqb ymm3, ymm2, ymm0     # changed?",
+    "        vpmovmskb eax, ymm3",
+    "        not     eax",
+    "        popcnt  eax, eax",
+    "        add     r10d, eax",
+  ];
+  const steps = [];
+  steps.push({ cap: '<b>Parsed.</b> Pieces as OFF bits, dots as nothing. The degree rule has not run yet, so even the given pieces show no live edge.', lines: [], draw(ctx) { drawGrid(ctx, ctx.g, snaps[0].cells); } });
+  for (let k = 1; k < snaps.length; k++) {
+    const s = snaps[k], n = s.changed.length;
+    let cap;
+    if (k === 1) cap = `<b>Sweep 1</b>: gather, then the rule. Every given piece has two OFF bits, so its other two edges go ON (teal) and the dots beside them gather a live edge; a dot next to a hole or the border gets an edge off. ${n} cells changed (amber). No dot is decided yet: that takes two known edges.`;
+    else if (n) cap = `<b>Sweep ${k}</b>: ${n} cells changed, all of them gathers of what sweep 1 decided. The sweep is in place and row-major here, so a decision higher up is seen by the rows below in the same sweep, as in the assembly's red-black order.`;
+    else cap = `<b>Sweep ${k}</b>: nothing changed, the fixed point. In this small example no dot gets two known edges from its neighbours alone, so part 1 is the given pieces: ${PART1}. On the puzzle input the first sweep decides 65% of the edges, the second 21%, and after six the worklist takes the rest.`;
+    steps.push({ cap, lines: n ? [1, 2, 3, 7, 8, 13, 14, 15, 16, 17, 18, 19, 23, 24] : [25, 26, 27, 28, 29], draw(ctx) { drawGrid(ctx, ctx.g, s.cells, { hot: s.changed }); } });
+  }
+  Anim('a2', { vb: '0 0 560 310', code: CODE, steps, ms: 3000 });
+})();
+
+// ---------------------------------------------------------------- anim 3: chains and the loop rule
+(function () {
+  const CODE = [
+    "# one step of the walk, slot k: (cur, prev)",
+    "        movzx   eax, byte ptr [r12 + cur]",
+    "        and     eax, 15",
+    "        mov     eax, [r15 + H_SUM + rax*4]",
+    "        lea     eax, [rax + cur*2]",
+    "        sub     eax, prev        # next; cur itself at an end",
+    "        cmp     eax, cur",
+    "        je      .Lend_k",
+    "        inc     dword ptr [rsp + 58 + 4*k]",
+    "        mov     prev, cur",
+    "        mov     cur, eax",
+    "",
+    "# the loop rule on the two ends of a chain (r10, r8)",
+    ".Lcheck_ends:",
+    "        mov     edi, r8d",
+    "        sub     edi, r10d        # +-1 or +-256: adjacent",
+    "        ...",
+    "        movzx   edi, byte ptr [r12 + r10]",
+    "        mov     r11d, edi",
+    "        shr     r11d, 4",
+    "        or      r11d, edi",
+    "        bt      r11d, eax",
+    "        jc      .Lce_ret         # already decided",
+    "        add     eax, 4",
+    "        bts     edi, eax         # OFF here ...",
+    "        mov     [r12 + r10], dil",
+    "        xor     eax, 2",
+    "        movzx   edi, byte ptr [r12 + r8]",
+    "        bts     edi, eax         # ... and there",
+    "        mov     [r12 + r8], dil",
+    "        mov     [r14], r10w      # both back on the worklist",
+    "        mov     [r14 + 2], r8w",
+    "        add     r14, 4",
+  ];
+  function drawChains(ctx, g, c, ch, hits) {
+    const ends = ch.paths.flatMap(p => [p[0], p[p.length - 1]]);
+    drawGrid(ctx, g, c, { ends, hot: hits.flat() });
+    // other[] arrows between the two ends of each chain
+    for (const p of ch.paths) {
+      if (p.length < 2) continue;
+      const a = p[0], b = p[p.length - 1];
+      const x1 = cx(a) + CS / 2, y1 = cy(a) + CS / 2, x2 = cx(b) + CS / 2, y2 = cy(b) + CS / 2;
+      const mx = (x1 + x2) / 2 + (y2 - y1) * .25, my = (y1 + y2) / 2 - (x2 - x1) * .25;
+      g.appendChild(ctx.el('path', { d: `M${x1} ${y1} Q${mx} ${my} ${x2} ${y2}`, stroke: 'var(--acc4)', 'stroke-width': 1.2, fill: 'none', 'stroke-dasharray': '4 3', opacity: .8 }));
+    }
+  }
+  const steps = [];
+  const first = p2[0];
+  steps.push({ cap: `<b>After part 1: ${first.ch.paths.length} chains</b>, ${live(first.cells)} live edges of the ${N} the loop needs. Each chain's two ends are outlined; the dashed arc is <code>other[]</code>, built by walking each chain from one end (five chains at a time on the real board).`, lines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], draw(ctx) { drawChains(ctx, ctx.g, first.cells, first.ch, []); } });
+  for (let k = 1; k < p2.length; k++) {
+    const s = p2[k], prev = p2[k - 1];
+    const names = s.hits.map(([a, b]) => `(${(a / S | 0) - 1},${a % S - 1})–(${(b / S | 0) - 1},${b % S - 1})`).join(', ');
+    const sizes = s.hits.map(([a]) => prev.ch.paths.find(p => p[0] === a || p[p.length - 1] === a).length);
+    const one = s.hits.length === 1;
+    steps.push({ cap: `<b>The loop rule</b>: the two ends of ${one ? 'a chain are' : s.hits.length + ' chains are each'} adjacent across an undecided edge, at ${names}. Closing ${one ? 'it' : 'any of them'} would make a loop of ${one ? sizes[0] : sizes.join(', ')} cells, not ${N}, so ${one ? 'the edge goes' : 'those edges go'} OFF in both cells and the cells go back on the worklist.`, lines: [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33], draw(ctx) { drawChains(ctx, ctx.g, prev.cells, prev.ch, s.hits); } });
+    const done = live(s.cells) === N;
+    steps.push({ cap: done ? `<b>The degree rule finishes it.</b> Every cell has two live edges, the ${N} edges are one loop (the walk's steps add up to the live edges), and the board scores ${PART2}.` : `<b>The degree rule follows through</b>: with that edge off, the cells at both ends have two OFF edges and their other edges go ON, which joins chains and moves <code>other[]</code> to the new ends. ${s.ch.paths.length} chains remain.`, lines: done ? [] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], draw(ctx) { drawChains(ctx, ctx.g, s.cells, s.ch, []); } });
+  }
+  Anim('a3', { vb: '0 0 560 310', code: CODE, steps, ms: 3600 });
+})();
+</script>
+</body>
+</html>
