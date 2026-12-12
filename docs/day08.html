@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Day 8: Neutrino Pass, in AVX2</title>
+<title>Day 8: Neutrino Pass, in AVX-512</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
@@ -12,8 +12,8 @@
   <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day06.html">Day 6</a><a href="day07.html">Day 7</a><a class="cur" href="day08.html">Day 8</a><a href="day09.html">Day 9</a><a href="day10.html">Day 10</a><a href="day11.html">Day 11</a><a href="day12.html">Day 12</a></nav>
 </div></header>
 <main>
-<h1>Day 8: Neutrino Pass <small>sixteen letters from position 10<sup>14</sup> of a string that is never built: a square-root hop per letter, four letters per register, in double precision. 0.5 µs.</small></h1>
-<p><span class="pill a">day08.S</span><span class="pill t">AVX2</span><span class="pill t">FMA</span><span class="pill t">no libc</span><span class="pill">400 lines</span></p>
+<h1>Day 8: Neutrino Pass <small>sixteen letters from position 10<sup>14</sup> of a string that is never built: a square-root hop per letter, eight letters per register, in double precision. 105 ns.</small></h1>
+<p><span class="pill a">day08.S</span><span class="pill t">AVX-512F/DQ</span><span class="pill t">AVX-512 VBMI</span><span class="pill t">FMA</span><span class="pill t">no libc</span><span class="pill">467 lines</span></p>
 
 <p class="lede">A seed of k letters is extended step by step: step N takes the N letters starting at the Nth letter and appends them in reverse. The password is a run of letters far along the extended string: position 1244 in part 1, position 100 000 001 244 in part 2.
 The Python reference for part 1 just extends the string. For part 2 nobody extends anything: a string of 10<sup>14</sup> letters would take fourteen million steps and 100 TB. The assembly never extends the string in either part. Every letter is traced back to the seed through the step that appended it, and that trace is short because each hop takes a square root of the position.</p>
@@ -27,30 +27,35 @@ The Python reference for part 1 just extends the string. For part 2 nobody exten
 <p>N itself is the solution of a quadratic: with m = p − k, N = ⌊(1 + √(8m+1)) / 2⌋. The animation traces the example's first password letter from position 60 (three hops, shown on the string with the blocks of each step marked) and then from position 10<sup>14</sup> + 60 (six hops, no string to show).</p>
 <div id="a2"></div>
 
-<h2>3. Four positions per register, in double precision</h2>
-<p>The hop is a dozen arithmetic operations with one square root, and the sixteen letters of a password are independent, so the natural shape is a vector of positions with every lane hopping at once. The positions go up to 10<sup>14</sup>, beyond 32-bit lanes, and AVX2 has no 64-bit integer multiply or square root. It does have 64-bit <em>doubles</em>, and every quantity in the hop is an integer below 2<sup>53</sup>: the positions (below 2<sup>50</sup>), 8m+1, N(N−1). So the lanes are doubles, and the arithmetic is exact. Both parts' positions live in one array of doubles, four per <code>ymm</code>; each pass over the array hops every active lane (p ≥ k) and leaves the others alone with a blend, skips a register whose four lanes are all done, and the loop ends when no lane is active. Nine registers, each a chain of about 60 cycles with a 20-cycle square root in it, pipeline against each other.</p>
+<h2>3. Eight positions per register, in double precision</h2>
+<p>The hop is a handful of arithmetic operations with one square root, and the sixteen letters of a password are independent, so the natural shape is a vector of positions with every lane hopping at once. The positions go up to 10<sup>14</sup>, beyond 32-bit lanes. Every quantity in the hop is an integer below 2<sup>53</sup>: the positions (below 2<sup>50</sup>), 8m+1, N(N−1). So the lanes are doubles, and the arithmetic is exact. Both parts' positions live in five <code>zmm</code> registers, eight lanes each: part 1's sixteen, part 2's sixteen, and zeros, which are below k and never move. Each pass recomputes a mask of the active lanes (p ≥ k) with <code>vcmppd</code> into a mask register, hops them with a masked move, and skips a register with no active lane at all.</p>
+<p>The hop is written as a chain of six operations: one FMA for 8m + 1 = 8p + (1 − 8k) straight from p, <code>vsqrtpd</code>, an FMA for (√ + 1)/2, <code>vrndscalepd</code> for the floor, and two FMAs for p′ = N·(N/2 + 3/2) + (k − 2 − p), whose last term is computed beside the square root. Every intermediate is still an integer (or half-integer) below 2<sup>53</sup>, and each FMA rounds once, so the result is exact.</p>
 <p>The one place a double could go wrong is the floor. It does not: if 8m+1 is a perfect square (2N−1)², <code>vsqrtpd</code> returns it exactly; otherwise 8m+1 and (2N−1)² are both 1 mod 8, so they differ by at least 8 and the root is at least 8 / (2·√(8m+1)) &gt; 10<sup>−7</sup> away from any odd integer, against a rounding error below 10<sup>−8</sup>. No fixup is needed, and none is done (the Python reference's test checks it exhaustively below 200 000 and at the puzzle's positions).</p>
 <div id="a3"></div>
 
 <h2>What was slow</h2>
-<p>Not much; the whole solve is a few hundred nanoseconds and the harness's two clock reads are a measurable part of its 0.5 µs figure. Tight-loop timing (20 000 solves back to back, best of 20):</p>
+<p>Not much; the whole solve is a hundred nanoseconds and the harness's two clock reads are a measurable part of its 0.1 µs figure. Tight-loop timing on one core:</p>
 <table class="t">
-<tr><th>Version</th><th>Change</th><th class="num">ns</th><th class="num">harness µs</th></tr>
-<tr><td>1</td><td>Every register hops on every pass until the last lane is done. The part 1 lanes reach the seed after three or four hops and then spend two more passes computing square roots of 1 that the blend throws away.</td><td class="num">230</td><td class="num">0.6</td></tr>
-<tr><td>2</td><td><code>vmovmskpd</code>, <code>test</code>, <code>jz</code>: skip a register whose four lanes are all inactive. The branch pattern is the same on every solve, so the predictor learns it.</td><td class="num">204</td><td class="num">0.5</td></tr>
+<tr><th>Version</th><th>Change</th><th class="num">ns</th></tr>
+<tr><td>1</td><td>AVX2, Intel Core Ultra X7 358H: every <code>ymm</code> of the lane array hops on every pass until the last lane is done.</td><td class="num">230</td></tr>
+<tr><td>2</td><td>AVX2, Intel: <code>vmovmskpd</code>, <code>test</code>, <code>jz</code> skip a register whose four lanes are all inactive.</td><td class="num">204</td></tr>
+<tr><td>2</td><td>The same AVX2 code on the AMD Ryzen 7 255 (Zen 4), where everything below is measured.</td><td class="num">143</td></tr>
+<tr><td>3</td><td>AVX-512: lanes in five <code>zmm</code> registers instead of memory, masks instead of blends, the positions built with <code>vcvtqq2pd</code> and the letters and digits with <code>vpermb</code> instead of scalar loops; every register hops on every pass.</td><td class="num">135</td></tr>
+<tr><td>4</td><td>Skip a register with no active lane (<code>kortestb</code>, <code>jz</code>). On Zen 4 a 512-bit <code>vsqrtpd</code> occupies the square-root unit for 16 cycles, so the padding register and the finished part 1 registers were costing most of the hop loop.</td><td class="num">114</td></tr>
+<tr><td>5</td><td>The six-operation chain above (8m + 1 from p directly, p′ from N in two FMAs), one hop about seven cycles shorter.</td><td class="num">105</td></tr>
 </table>
-<p>Of the 200 ns, the hop loop is about half: six passes over at most nine registers, bounded by the square-root unit's throughput. The rest is parsing three lines, converting 32 positions to doubles one <code>vcvtsi2sd</code> at a time, and the scalar pass that turns 32 seed positions into letters and digits.</p>
+<p>Of the 105 ns, parsing the three lines takes about 20 and the decode about 7; the rest is the hop loop, bound by the latency of the six-hop chain for part 2 and by the square-root unit while part 1 is still hopping.</p>
 
 <h2>Why it is fast</h2>
 <ul>
 <li><strong>Work backwards from the answer.</strong> The forward algorithm builds 10<sup>14</sup> letters to read sixteen. The inverse map is a closed form per letter: find the step that appended it, mirror within that step's window, repeat. Six hops per letter.</li>
-<li><strong>Doubles are exact 53-bit integers.</strong> AVX2 has no 64-bit multiply, square root or compare-and-blend for integers, but it has all of them for doubles, and nothing here exceeds 2<sup>53</sup>. The kernel is the formula written in <code>vmulpd</code>, <code>vsqrtpd</code>, <code>vroundpd</code>, <code>vfmadd231pd</code> and <code>vblendvpd</code>.</li>
+<li><strong>Doubles are exact 53-bit integers.</strong> There is no vector 64-bit integer square root, but there is one for doubles, and nothing here exceeds 2<sup>53</sup>. The kernel is the formula written in <code>vfmadd213pd</code>, <code>vsqrtpd</code> and <code>vrndscalepd</code>, with masked moves.</li>
 <li><strong>Prove the rounding away.</strong> A mod-8 argument shows the floor of (1+√(8m+1))/2 cannot be off, so there is no fixup chain after the square root.</li>
-<li><strong>Independent chains.</strong> Sixteen letters per part are sixteen independent traces; nine registers of four lanes give the square-root unit something to do while each chain waits on its own.</li>
+<li><strong>Independent chains.</strong> Sixteen letters per part are sixteen independent traces; five registers of eight lanes give the square-root unit something to do while each chain waits on its own.</li>
 <li><strong>Branch on what is predictable.</strong> The only branches are "is this register done" and "is any lane still active"; their pattern is identical on every solve.</li>
 </ul>
 
-<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+<footer>Solutions written by Claude via Claude Code; benchmarked on an AMD Ryzen 7 255 (Zen 4). <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
 </main>
 
 <script src="anim.js"></script>
@@ -151,54 +156,45 @@ const fmt = v => Number.isInteger(v) ? String(v) : v.toFixed(3);
   const final = cur;
   console.assert(final.map(i => SEED[i]).join('') === 'edeb', 'kernel trajectory');
   const CODE = [
-    ".Lhop:",
-    "        xor     r8d, r8d                 # any lane still active?",
-    "        lea     rsi, [r14 + LANES]",
-    "        mov     ecx, r10d                # registers of 4 lanes",
-    ".Lvec:",
-    "        vmovapd ymm0, [rsi]              # p",
-    "        vcmppd  ymm1, ymm0, ymm9, 13     # active: p >= k",
-    "        vmovmskpd eax, ymm1",
-    "        test    eax, eax",
-    "        jz      .Lvec_next               # all four in the seed",
-    "        or      r8d, eax",
-    "        vsubpd  ymm2, ymm0, ymm9         # m = p - k",
-    "        vmaxpd  ymm2, ymm2, ymm13        # done lanes: 0, not NaN",
-    "        vmulpd  ymm3, ymm2, ymm12        # 8m",
-    "        vaddpd  ymm3, ymm3, ymm10        # 8m + 1",
-    "        vsqrtpd ymm3, ymm3",
-    "        vaddpd  ymm3, ymm3, ymm10        # 1 + sqrt",
-    "        vmulpd  ymm3, ymm3, ymm11        # / 2",
-    "        vroundpd ymm3, ymm3, 9           # N = floor(...), exact",
-    "        vsubpd  ymm4, ymm3, ymm10        # N - 1",
-    "        vmulpd  ymm5, ymm3, ymm4         # N(N-1)",
-    "        vaddpd  ymm4, ymm4, ymm4         # 2N - 2",
-    "        vfmadd231pd ymm4, ymm5, ymm11    # + N(N-1)/2",
-    "        vsubpd  ymm4, ymm4, ymm2         # - m  -> p'",
-    "        vblendvpd ymm0, ymm0, ymm4, ymm1 # active lanes hop",
-    "        vmovapd [rsi], ymm0",
-    ".Lvec_next:",
-    "        add     rsi, 32",
-    "        dec     ecx",
-    "        jnz     .Lvec",
-    "        test    r8d, r8d",
+    ".Lhop:                                   # 5 zmm: 40 lanes",
+    "        kortestb k1, k1                  # no active lane in zmm16?",
+    "        jz      1f                       #   then skip its square root",
+    "        vmovapd zmm1, zmm16",
+    "        vfmadd213pd zmm1, zmm22, zmm23   # 8p + (1 - 8k) = 8m + 1",
+    "        vsubpd  zmm0, zmm26, zmm16       # (k - 2) - p",
+    "        vsqrtpd zmm1, zmm1",
+    "        vfmadd213pd zmm1, zmm24, zmm24   # (sqrt + 1) / 2",
+    "        vrndscalepd zmm2, zmm1, 9        # N = floor(...), exact",
+    "        vmovapd zmm1, zmm2",
+    "        vfmadd213pd zmm1, zmm24, zmm25   # N/2 + 3/2",
+    "        vfmadd213pd zmm1, zmm2, zmm0     # N(N/2 + 3/2) + k - 2 - p = p'",
+    "        vmovapd zmm16{k1}, zmm1          # active lanes hop",
+    "1:      ...                              # zmm17 .. zmm20 alike",
+    "        vcmppd  k1, zmm16, zmm21, 13     # active next pass: p >= k",
+    "        ...                              # k2 .. k5",
+    "        korb    k6, k1, k2",
+    "        ...",
+    "        kortestb k6, k5                  # any lane left?",
     "        jnz     .Lhop",
     "",
-    "        vcvttpd2dq xmm0, ymmword ptr [rsi]  # lanes -> seed positions",
-    "        ...                              # letters and digits, scalar",
+    "        vcvttpd2qq zmm0, zmm16           # lanes -> seed positions",
+    "        vpmovqb xmm0, zmm0               #   as bytes",
+    "        vpermb  zmm1, zmm0, zmm1         # letters: a lookup in the seed",
+    "        ...                              # digits: vpermb, vpmaddubsw,",
+    "        ...                              #   vpmaddwd, vpmuludq, vpmullq",
   ];
   const X0 = 120, W = 112, G = 6, DY = 26;
   const row = (ctx, parent, r, label, vals, font = 10) => ctx.cells(parent, { x: X0, y: 36 + r * DY, n: 4, w: W, h: 22, gap: G, label, vals, font });
   function setup(ctx) {
     for (let i = 0; i < 4; i++) ctx.text(ctx.p, X0 + i * (W + G) + W / 2, 26, `lane ${i}`, 'lbl m', { 'text-anchor': 'middle', 'font-size': 9 });
-    ctx.state.P = row(ctx, ctx.p, 0, 'p (ymm0)', ps); ctx.state.P.cls('id');
+    ctx.state.P = row(ctx, ctx.p, 0, 'p (zmm18)', ps); ctx.state.P.cls('id');
   }
-  const steps = [{ cap: `<b>Four positions of the example's part 2</b> (0-based 10<sup>14</sup>+59 … +62) as doubles. Every value below is an integer under 2<sup>53</sup>, so the lanes are exact; k = ${K} is broadcast in ymm9, the constants 1, ½ and 8 in ymm10 to ymm12.`, lines: [6], draw(ctx) {} }];
+  const steps = [{ cap: `<b>Four positions of the example's part 2</b> (0-based 10<sup>14</sup>+59 … +62), four of a register's eight lanes, as doubles. Every value below is an integer under 2<sup>53</sup>, so the lanes are exact; k = ${K} is broadcast in zmm21, the constants 8, 1 − 8k, ½, 3/2 and k − 2 in zmm22 to zmm26.`, lines: [1], draw(ctx) {} }];
   passes.forEach((P, h) => steps.push({
-    cap: `<b>Pass ${h + 1}.</b> ${P.act.every(Boolean) ? 'All four lanes active.' : `Lane${P.act.filter(a => !a).length > 1 ? 's' : ''} ${P.act.map((a, i) => a ? null : i).filter(v => v != null).join(', ')} already in the seed: <code>vmaxpd</code> gives them m = 0 (a square root of 1 instead of a NaN) and the blend keeps their value.`} N = ⌊(1 + √(8m+1))/2⌋ by <code>vsqrtpd</code> and <code>vroundpd</code>, then p' = (2N−2) + N(N−1)/2 − m with one <code>vfmadd231pd</code>: ${P.cur.map((v, i) => P.act[i] ? `${v} → ${P.hs[i].q}` : `${v} stays`).join(', ')}.`,
-    lines: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
+    cap: `<b>Pass ${h + 1}.</b> ${P.act.every(Boolean) ? 'All four lanes active.' : `Lane${P.act.filter(a => !a).length > 1 ? 's' : ''} ${P.act.map((a, i) => a ? null : i).filter(v => v != null).join(', ')} already in the seed: the mask leaves them out of the final masked move (their own arithmetic may be a NaN; it is never stored).`} N = ⌊(1 + √(8m+1))/2⌋ by <code>vsqrtpd</code> and <code>vrndscalepd</code>, then p' = N(N/2 + 3/2) + (k − 2 − p) with two FMAs: ${P.cur.map((v, i) => P.act[i] ? `${v} → ${P.hs[i].q}` : `${v} stays`).join(', ')}.`,
+    lines: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20],
     draw(ctx) {
-      const A = row(ctx, ctx.g, 1, 'active', P.act.map(a => a ? 1 : 0)); P.act.forEach((a, i) => A.set(i, null, a ? 'one' : 'zero'));
+      const A = row(ctx, ctx.g, 1, 'k1 (active)', P.act.map(a => a ? 1 : 0)); P.act.forEach((a, i) => A.set(i, null, a ? 'one' : 'zero'));
       const M = row(ctx, ctx.g, 2, 'm = p − k', P.cur.map((v, i) => P.act[i] ? P.hs[i].m : 0)); P.act.forEach((a, i) => M.set(i, null, a ? '' : 'dim'));
       const R = row(ctx, ctx.g, 3, '√(8m+1)', P.sq.map(fmt)); P.act.forEach((a, i) => R.set(i, null, a ? 'msk' : 'dim'));
       const N = row(ctx, ctx.g, 4, 'N', P.cur.map((v, i) => P.act[i] ? P.hs[i].N : 1)); P.act.forEach((a, i) => N.set(i, null, a ? 'hot' : 'dim'));
@@ -208,8 +204,8 @@ const fmt = v => Number.isInteger(v) ? String(v) : v.toFixed(3);
       const left = P.next.filter(v => v >= K).length;
       ctx.text(ctx.g, X0, 36 + 7 * DY + 14, `after pass ${h + 1}: ${left} lane${left === 1 ? '' : 's'} still active` + (left ? '' : '; this register is skipped from now on'), 'note');
     } }));
-  steps.push({ cap: `<b>Done.</b> <code>vmovmskpd</code> of p ≥ k is 0 for every register, so the loop ends; the part 1 lanes got there two passes earlier and were skipped since. <code>vcvttpd2dq</code> turns the lanes into seed positions ${final.join(', ')}, which read <code>${final.map(i => SEED[i]).join('')}</code> in <code>${SEED}</code>: the first four letters of <code>edebcaac</code>. The same positions are the digits of the harness's integer answer.`,
-    lines: [31, 32, 34, 35],
+  steps.push({ cap: `<b>Done.</b> The masks of p ≥ k are 0 for every register, so the loop ends; the part 1 registers got there two passes earlier and were skipped since. <code>vcvttpd2qq</code> turns the lanes into seed positions ${final.join(', ')}, which read <code>${final.map(i => SEED[i]).join('')}</code> in <code>${SEED}</code>: the first four letters of <code>edebcaac</code>. <code>vpmovqb</code> packs them to bytes, one <code>vpermb</code> looks all the letters up in the seed, and the same positions, right-aligned by another <code>vpermb</code>, become the digits of the harness's integer answer with three multiply-adds.`,
+    lines: [22, 23, 24, 25, 26],
     draw(ctx) { ctx.state.P.vals(final, 'res'); row(ctx, ctx.g, 1, 'letter', final.map(i => SEED[i])).cls('res'); row(ctx, ctx.g, 2, 'digit', final).cls('id'); } });
   Anim('a3', { vb: '0 0 600 236', code: CODE, setup, steps, ms: 3400 });
 })();

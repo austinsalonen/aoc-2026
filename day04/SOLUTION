@@ -4,3 +4,4 @@ shared  = libday04.so
 python  = day04.py
 answer1 = 7973
 answer2 = 1919
+requires = x86-64 with AVX2, AVX-512 F/BW/VL/VBMI/VBMI2, BMI1, BMI2, POPCNT

@@ -1,4 +1,4 @@
-/* day03.h -- "Day 3: Foggy Forest" solution API (AVX2 assembly kernels).
+/* day03.h -- "Day 3: Foggy Forest" solution API (AVX-512 assembly kernels).
  *
  * Intended use by a harness that runs several days:
  *
@@ -9,7 +9,7 @@
  *
  * day03_solve() may be called repeatedly on the same handle (for repeated
  * timing); every call redoes the full parse and count from the raw input.
- * Requires AVX2, BMI1, BMI2 and POPCNT (any Haswell-class or later x86-64).
+ * Requires AVX-512 F/BW/VL/VBMI2/VPOPCNTDQ, BMI1 and BMI2 (written for Zen 4).
  * Grid limit: 160 x 160.
  */
 #ifndef DAY03_H

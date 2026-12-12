@@ -1,4 +1,4 @@
-# Day 7 -- AVX2 assembly solution, no libc.
+# Day 7 -- AVX-512 assembly solution, no libc.
 #   make        builds libday07.so (for ../harness) and ./day07 (standalone driver)
 #   make test   runs the example (SHOVEL twice, expects 10185,13797), then the input
 CC    = gcc

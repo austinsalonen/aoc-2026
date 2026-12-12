@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Day 10: Factory Shelters, in AVX2</title>
+<title>Day 10: Factory Shelters, in AVX-512</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
@@ -12,44 +12,46 @@
   <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day06.html">Day 6</a><a href="day07.html">Day 7</a><a href="day08.html">Day 8</a><a href="day09.html">Day 9</a><a class="cur" href="day10.html">Day 10</a><a href="day11.html">Day 11</a><a href="day12.html">Day 12</a></nav>
 </div></header>
 <main>
-<h1>Day 10: Factory Shelters <small>one instruction stream for every robot in a maze. A* over the joint state, steered by exact two-robot tables, with the big chambers collapsed onto their start-to-shelter paths. 836 µs.</small></h1>
-<p><span class="pill a">day10.S</span><span class="pill t">AVX2</span><span class="pill t">BMI2</span><span class="pill t">no libc</span><span class="pill">1950 lines</span></p>
+<h1>Day 10: Factory Shelters <small>one instruction stream for every robot in a maze. A* over the joint state, steered by exact two-robot tables, with the big chambers collapsed onto their start-to-shelter paths. 547 µs.</small></h1>
+<p><span class="pill a">day10.S</span><span class="pill t">AVX2</span><span class="pill t">AVX-512 VBMI</span><span class="pill t">AVX-512DQ</span><span class="pill t">BMI2</span><span class="pill t">no libc</span><span class="pill">2290 lines</span></p>
 
 <p class="lede">Mazes separated by blank lines. Each <code>@</code> robot sits in its own walled chamber with one <code>S</code> shelter. Part 1 is easy: per maze, the sum of the robots' shortest paths, multiplied over the mazes. Part 2 broadcasts <em>one</em> stream of instructions (right, left, down, up) to every robot of a maze; a robot facing a wall stays put. How short can the stream be and still leave every robot on its shelter at the same moment? Multiply those over the mazes.
-The Python reference does a breadth-first search over the joint position of all robots, deduplicating identical chambers, and takes 2.5 s on the puzzle input. The joint space is the problem: the 12-robot maze has 106 million reachable joint states. The assembly searches the same space with A*, but a heuristic strong enough to visit 469 of those states instead of 106 million has to be computed first, and that is where most of the 836 µs goes.</p>
+The Python reference does a breadth-first search over the joint position of all robots, deduplicating identical chambers, and takes 2.5 s on the puzzle input. The joint space is the problem: the 12-robot maze has 106 million reachable joint states. The assembly searches the same space with A*, but a heuristic strong enough to visit 469 of those states instead of 106 million has to be computed first, and that is where about half of the 547 µs goes.</p>
 
 <h2>1. Chambers, cells and the joint state</h2>
-<p>A flood fill from each robot numbers the cells of its chamber in breadth-first order and records, for every cell and letter, where the robot ends up: the neighbour, or the cell itself at a wall. That table is the whole maze as far as part 2 is concerned. A second pass from the shelter gives every cell its distance to it (part 1 is the distance of cell 0), plus a parent pointer and the letter toward the shelter, which section 3 needs. Chambers that are translations of each other with the start and shelter in the same places are merged: their robots always agree, so one of them stands for all.</p>
+<p>A flood fill from each robot numbers the cells of its chamber in breadth-first order and records, for every cell and letter, where the robot ends up: the neighbour, or the cell itself at a wall. That table is the whole maze as far as part 2 is concerned. The flood also records each new cell's BFS parent and the letter back to it. Every chamber in the input is a tree, so that is enough: the start-to-shelter path is the shelter's chain of parents, and one pass in cell order (parents come first) gives every cell the path position it hangs from, its distance to it, and its distance to the shelter, <em>off</em> + (path length − 1 − <em>pos</em>). Part 1 is the distance of cell 0. A chamber with a loop falls back to a second BFS from the shelter. The flood itself keeps its counters in registers: cells are numbered in discovery order, so the queue is just 0, 1, 2, …, and "new cell" and "wall" become counts with <code>sbb</code>. Chambers that are translations of each other with the start and shelter in the same places are merged: their robots always agree, so one of them stands for all.</p>
 <p>The joint state packs one cell index per distinct chamber, B bits each, into a qword; B is 5 for the 17- and 31-cell chambers and 11 for the 1151-cell ones. Applying a letter to every robot is one 8-byte load per chamber (the cell's four transitions are stored side by side), widened to four qword lanes with <code>vpmovzxwq</code>, shifted into place and ORed: the four successor states, one per letter, fall out of the same register.</p>
 <div id="a1"></div>
 
 <h2>2. A heuristic is a table: exact two-robot distances</h2>
 <p>A* needs a lower bound on the moves still needed from a joint state. Each robot's own distance to its shelter is one, but it ignores the conflict that makes the puzzle hard: a letter that helps one robot pushes another away. The bound that captures it is the exact answer for a <em>pair</em> of robots, over every pair of cells, and the maximum over all pairs of the state's robots. For two 17-cell chambers that is a 17 × 17 table, built backwards from (shelter, shelter): layer k holds the states from which some letter reaches a layer k−1 state.</p>
-<p>In the assembly a table row is one 32-byte register (chambers of at most 32 cells), and a layer is a <em>sweep</em>: for every row a and letter d, the successor row is row trans<sub>A</sub>[a][d] of the table, and the successor <em>columns</em> are a permutation of that row given by trans<sub>B</sub>[·][d]. A <code>vpshufb</code> is a 16-entry byte permutation, so the row is gathered in two halves and blended; compare the gathered bytes with k, AND with "still unreached", and write k+1 where both hold. Four letters per row, one sweep per layer: a few thousand cycles per table. The sweep stops when the start pair is reached, and anything still unreached is treated as one layer further, which keeps the bound valid.</p>
-<p>With 12 chambers there are 66 pairs. Only the 24 whose paths have the longest <em>shortest common supersequence</em> (the two letter strings interleaved as tightly as possible, a lower bound on their joint cost) get tables: the search hardly notices, and the tables of that maze cost half as much.</p>
+<p>In the assembly a table row is one 32-byte register (chambers of at most 32 cells), and a layer is a <em>sweep</em>: for every row a and letter d, the successor row is row trans<sub>A</sub>[a][d] of the table, and the successor <em>columns</em> are a permutation of that row given by trans<sub>B</sub>[·][d]. AVX-512 VBMI's <code>vpermb</code> permutes all 32 bytes of a row in one instruction (AVX2's <code>vpshufb</code> only permutes within 16-byte halves, which took two <code>vpermq</code>, two <code>vpshufb</code> and a blend); compare the permuted bytes with k, AND with "still unreached", and write k+1 where both hold. Four letters per row, one sweep per layer: a few thousand cycles per table. The sweep stops when the start pair is reached, and anything still unreached is treated as one layer further, which keeps the bound valid; that value is written into the table once it is built, so a lookup is a plain load.</p>
+<p>With 12 chambers there are 66 pairs. Only the 16 whose paths have the longest <em>shortest common supersequence</em> (the two letter strings interleaved as tightly as possible, a lower bound on their joint cost) get tables: the search hardly notices, and the tables of that maze cost a quarter as much. With 11 or fewer the search falls off a cliff (469 pops become 1 600 and more).</p>
+<p>The search reads all of these at once. Per maze, the cell of chamber i for every pair comes out of the state with one <code>vpermd</code> (choosing the dword that holds the field) and one <code>vpsrlvd</code>, the table addresses with a shift and two adds, and a <code>vpgatherdd</code> fetches eight pair values; a chamber that is in no selected pair gets a "self" lane that reads its own distance instead. The maximum of up to 24 lanes is h. For the 12-robot maze that is about 50 instructions where a scalar loop over the pairs took 400.</p>
 <div id="a2"></div>
 
 <h2>3. Big chambers: collapse onto the path</h2>
 <p>The last maze has two chambers of 1151 cells; a cell × cell table would have 1.3 million states and be mostly about places the robots never go. Every chamber in the input is a tree, so a robot's route to its shelter is unique: the start-to-shelter path, with side corridors hanging off it. Collapse the chamber onto that path: a cell becomes (the path position it hangs from, its distance to that position). A letter then moves a <em>position</em> forward (if it is the path's next letter), backward (the previous letter, reversed), or not at all, and "not at all" is allowed when the path cell is walled in that direction <em>or</em> has a side branch there, because a robot parked one step into the branch would stay. That makes the abstract moves a set rather than a single target, which is what keeps the table a lower bound; the cost of a state is the table value plus the smaller of the two robots' distances to the path.</p>
-<p>The table is over position × position: 305 × 425 for the big pair, 130 000 states instead of 1.3 million, and it is exactly the two-robot answer in the collapsed world: 537 at the start against the true 539, where the robots' own distances say 424. It is built by a layered backward BFS with no data-dependent branches: a byte per state says which of the 8 neighbour offsets lead to it under some letter; phase 1 turns every frontier state into 8 candidate indices with one <code>vpaddd</code> against a 256-entry table and stores them unconditionally; phase 2 walks the candidates, keeps those still unreached with a <code>cmov</code> and appends them to the next frontier at a position that only advances when the state was new.</p>
-<p>Two more cuts. The A* never asks about position pairs far from the diagonal (one robot nearly home while the other has barely left), so the BFS is confined to a band of half-width 2·max(n<sub>1</sub>,n<sub>2</sub>)/5 around it, 65% of the states. To keep the in-band values lower bounds, the ring of cells just outside the band is pre-seeded with the shortest common supersequence of the two remaining paths, from a bit-parallel LCS that costs seven word operations per row, and those seeds enter the BFS at their own layer. Out-of-band lookups return no bound. And a small pair (two 45-position paths) gets a row stride of 64 instead of 512, so its table lives in L1 during the search.</p>
+<p>The table is over position × position: 305 × 425 for the big pair, 130 000 states instead of 1.3 million, and it is exactly the two-robot answer in the collapsed world: 537 at the start against the true 539, where the robots' own distances say 424. It is built by a layered backward BFS with no data-dependent branches: a byte per state says which of the 8 neighbour offsets lead to it under some letter; phase 1 turns every frontier state into 8 candidate indices with one <code>vpaddd</code> against a 256-entry table and stores them unconditionally; phase 2 walks the candidates, keeps those still unreached with a <code>cmov</code> and appends them to the next frontier at a position that only advances when the state was new: the compare against 0xFFFF leaves the carry clear only for an unreached state, so <code>sbb r8d, -1</code> is the counter. Four candidates per round, about seven instructions each. Once the table is built, unreached and out-of-band entries are rewritten in one vector pass to their final values, so a lookup needs no tests.</p>
+<p>Two more cuts. The A* never asks about position pairs far from the diagonal (one robot nearly home while the other has barely left), so the BFS is confined to a band of half-width 3·max(n<sub>1</sub>,n<sub>2</sub>)/8 around it, 61% of the states. To keep the in-band values lower bounds, the ring of cells just outside the band is pre-seeded with the shortest common supersequence of the two remaining paths, from a bit-parallel LCS that costs seven word operations per row, and those seeds enter the BFS at their own layer. Out-of-band lookups return no bound. And a small pair (two 45-position paths) gets a row stride of 64 instead of 512, so its table lives in L1 during the search.</p>
 <div id="a3"></div>
 
 <h2>4. The search</h2>
-<p>A* with a bucket queue on f = g + h, last-in first-out within a bucket, and an open-addressing hash of the best g per state tagged with a generation number so it is never cleared between mazes. A pop reads a 16-byte node (state, next, g, hash slot), computes the four successors with the register trick of section 1, hashes them and prefetches their slots before anything else, then for each one: probe, “stored g or infinity” by <code>cmov</code> rather than a branch on whether the slot is live, skip if not better, otherwise evaluate h, push a node and lower the bucket cursor if f dropped. Because every component of h is consistent except the band fallback, f almost never drops and a state's first pop is final.</p>
+<p>A* with a bucket queue on f = g + h, last-in first-out within a bucket, and an open-addressing hash of the best g per state tagged with a generation number so it is never cleared between mazes. A pop reads a 16-byte node (state, next, g, hash slot), computes the four successors with the register trick of section 1, hashes them and prefetches their slots before anything else, then for each one: probe, “stored g or infinity” by <code>cmov</code> rather than a branch on whether the slot is live, skip if not better, otherwise evaluate h, push a node and lower the bucket cursor if f dropped. The four hashes are one AVX-512DQ <code>vpmullq</code>, a shift and a <code>vpmovqd</code>. h is evaluated by a routine picked per maze: the gather of section 2 for small chambers, and for two or three big chambers a version that keeps every cell, position and offset in registers (position and offset share one dword per cell). Because every component of h is consistent except the band fallback, f almost never drops and a state's first pop is final.</p>
 <p>What the heuristic buys: the five mazes need 209, 469, 380, 6 641 and 3 066 pops, against 106 million reachable joint states for a plain BFS on the second maze alone. The 6 641 is the three-robot maze of 127-cell chambers, where no pair bound can see the three-way conflict (h = 68 at the start, answer 80); it is the most expensive search even though the two-robot maze has far bigger chambers.</p>
 <div id="a4"></div>
 
 <h2>Where the time goes</h2>
-<p><code>rdtsc</code> tick points behind a <code>PROFILE</code> define, best of 6 rounds of 40 solves, pinned to the 4.8 GHz P-core, ticks converted at the 3.686 GHz TSC rate. The phases sum to about 880 µs; the harness's best of 3001 for the unprofiled solve is 836 µs.</p>
+<p><code>rdtsc</code> tick points behind a <code>PROFILE</code> define, best of 2000 solves, pinned to one core of the AMD Ryzen 7 255 (Zen 4, up to 5.0 GHz), ticks converted at its 3.793 GHz TSC rate. The phases sum to about 570 µs; the harness's best of 3001 for the unprofiled solve is 547 µs.</p>
 <table class="t">
 <tr><th>Phase</th><th>What</th><th class="num">µs</th></tr>
-<tr><td>parse + flood</td><td>wall map by <code>vpcmpeqb</code>, 26 chamber floods, distances, parents and path data; the two 1151-cell chambers are two thirds of it</td><td class="num">72</td></tr>
-<tr><td>small tables</td><td>40 sweep tables of 32 × 32 bytes (6 + 24 + 10 pairs), 4 letters × rows × layers of <code>vpshufb</code> gathers</td><td class="num">68</td></tr>
-<tr><td>big tables</td><td>4 collapsed tables: move masks, band fill and LCS seeds 21 µs; phase 1 96 µs for 90 500 states; phase 2 186 µs for 282 000 candidates</td><td class="num">303</td></tr>
-<tr><td>A*</td><td>10 765 pops, 17 200 pushes, about 40 ns per pop; the three-robot maze alone is 280 µs of it</td><td class="num">435</td></tr>
+<tr><td>parse + flood</td><td>wall map by <code>vpcmpeqb</code>, 26 chamber floods with distances and path data straight from the flood's parents; the two 1151-cell chambers are two thirds of it</td><td class="num">40</td></tr>
+<tr><td>small tables</td><td>32 sweep tables of 32 × 32 bytes (6 + 16 + 10 pairs), 4 letters × rows × layers of <code>vpermb</code></td><td class="num">35</td></tr>
+<tr><td>big tables</td><td>4 collapsed tables: move masks (64 columns per <code>zmm</code>), band fill and LCS seeds 19 µs; phase 1 64 µs for 78 800 states; phase 2 165 µs for 247 000 candidates</td><td class="num">248</td></tr>
+<tr><td>A*</td><td>10 765 pops, 17 200 pushes, about 23 ns per pop; the three-robot maze is 130 µs of it</td><td class="num">249</td></tr>
 </table>
-<p>The first working version took 1 300 µs. The path from there: pair selection by supersequence length (the 12-robot maze's tables 55 µs → 26 µs), the band with its seeds (big tables −16%), the branch-free slot test and early prefetch in A* (−10%), deriving the path data from the flood's own BFS instead of two more searches (flood plus prep 117 µs → 74 µs), and L1-resident strides for the small collapsed tables.</p>
+<p>The first working version took 1 300 µs. The path from there: pair selection by supersequence length (the 12-robot maze's tables 55 µs → 26 µs), the band with its seeds (big tables −16%), the branch-free slot test and early prefetch in A* (−10%), deriving the path data from the flood's own BFS instead of two more searches (flood plus prep 117 µs → 74 µs), and L1-resident strides for the small collapsed tables. That version measured 836 µs on the Intel Core Ultra X7 358H it was written for, and 865 µs on the Ryzen.</p>
+<p>On the Ryzen, hardware counters showed every phase running above 3 instructions per cycle with almost no branch mispredictions: the solve is bound by instruction count, not by latency, so the rework counted instructions. In order, best of 3001 on the whole input: tighter BFS phases (<code>popcnt</code> and a memory broadcast in phase 1, <code>cmp</code>/<code>cmovae</code>/<code>sbb</code> and 4× unrolling in phase 2) 865 → 747 µs; tables rewritten to final values plus register-only h for two and three big chambers 747 → 640 µs; the gathered h with self lanes 640 → 620 µs; 16 pairs instead of 24 −5 µs; distances and path straight from the flood for trees, with the flood's counters in registers 620 → 580 µs; the 3/8 band −12 µs; <code>vpermb</code> sweeps −17 µs; <code>zmm</code> move masks and <code>vpmullq</code> hashing −4 µs.</p>
 
 <h2>What did not work</h2>
 <ul>
@@ -59,18 +61,22 @@ The Python reference does a breadth-first search over the joint position of all 
 <li><strong>Exact cell × cell tables for the 127-cell chambers</strong>: 5 226 pops instead of 6 641, not worth three 16 000-state tables. Triples would help the search but cost more than they save.</li>
 <li><strong>A gather-based phase 2</strong> (<code>vpgatherdd</code> of 8 candidates, compress with <code>vpermd</code>): 3× slower. A gather that reads lines just written by scalar stores waits for them.</li>
 <li><strong>Two-wide unrolling of both BFS phases, neighbour masks interleaved into the table cells, a half-size hash table</strong>: no change, no change, slower. The loops are bound by dependent loads, not by the front end.</li>
+<li><strong>An AVX-512 phase 2</strong> on the Ryzen: sixteen candidates per round, <code>vpconflictd</code> to keep the first of equal lanes, one <code>vpgatherdd</code> for their values, <code>vpcompressd</code> onto the next frontier and sixteen word stores. 30% slower (maze 4 302 → 395 µs), whether the stores read their indices back from memory or from the register. The gather that follows the scalar stores into the same table is the cost, as it was on Intel.</li>
+<li><strong>Popping eight nodes at a time</strong> so that consecutive expansions do not wait on each other's pushes: no faster, and 8% more pops. With the predictor knowing nearly every branch, the search was never waiting on that chain.</li>
+<li><strong>A narrower or reshaped band.</strong> At 0.30 · max instead of 0.375 the two-robot search goes from 3 066 pops to 13 458 (and to 35 000 at 2/7). The popped states range from 120 positions below the diagonal to 94 above it, and from 186 below to 50 above the supersequence alignment, so neither a narrower straight band nor a band that follows the alignment fits the search.</li>
 </ul>
 
 <h2>Why it is fast</h2>
 <ul>
 <li><strong>Replace the search, then make its heuristic cheap.</strong> A pair table is a lower bound that already contains the puzzle's difficulty; computing 40 of them by vector sweeps is cheaper than one more order of magnitude of pops.</li>
 <li><strong>Abstract where the state space is big.</strong> Collapsing a 1151-cell tree onto its 305-cell path keeps the two-robot answer within 2 of exact at a tenth of the states, and the band takes a third of what is left.</li>
-<li><strong>Branch on nothing the data decides.</strong> Flood, distance BFS, both table builders and the A* slot test are <code>cmov</code>/<code>sete</code> chains; the only data-dependent branch in the hot path is "is this successor an improvement".</li>
-<li><strong>Reuse the first BFS.</strong> The shelter-distance pass already visits every cell in the right order; its parents give the path and, read once in that order, every cell's attach point. Two further searches went away.</li>
+<li><strong>Count instructions.</strong> With the branches learned and the data in L1/L2, the solve runs above 3 instructions per cycle, so every gain above came from doing the same work in fewer instructions: final values in the tables instead of tests at every lookup, one <code>vpermb</code> instead of five shuffles, eight lookups per gather, carries as counters.</li>
+<li><strong>Branch on nothing the data decides.</strong> Flood, both table builders and the A* slot test are <code>cmov</code>/<code>sbb</code> chains; the only data-dependent branch in the hot path is "is this successor an improvement".</li>
+<li><strong>Reuse the first BFS.</strong> In a tree the flood from the robot already has everything: its parents give the path, and read once in cell order, every cell's attach point and distance to the shelter. The three later searches of the first version all went away.</li>
 <li><strong>Prefetch the thing you will certainly touch.</strong> The four successor slots are hashed and prefetched before the stale check and the goal test; the hash table is 1 MiB and would otherwise cost an L2 miss per probe.</li>
 </ul>
 
-<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+<footer>Solutions written by Claude via Claude Code; benchmarked on an AMD Ryzen 7 255 (Zen 4). <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
 </main>
 
 <script src="anim.js"></script>
@@ -285,13 +291,7 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
     "# one letter d of the sweep of row a (SW_LETTER):",
     "        movzx   eax, word ptr [rbx + C_TRANS + r8*8 + d*2]",
     "        shl     eax, 5",
-    "        vmovdqu ymm7, [rdi + rax]     # successor row of A",
-    "        vpermq  ymm8, ymm7, 0x44      # low half twice",
-    "        vpermq  ymm9, ymm7, 0xEE      # high half twice",
-    "        vpshufb ymm8, ymm8, SHUF_d    # B's permutation",
-    "        vpshufb ymm9, ymm9, SHUF_d",
-    "        vmovdqu ymm0, [r12 + C_SEL + d*32]",
-    "        vpblendvb ymm8, ymm8, ymm9, ymm0",
+    "        vpermb  ymm8, SHUF_d, [rdi + rax]  # row of A, columns by B",
     "        vpcmpeqb ymm8, ymm8, ymm1     # == k ?",
     "        vpor    ymm6, ymm6, ymm8      # any letter hits",
     "# after the four letters:",
@@ -308,7 +308,7 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
     const cap = k === 1 ? `<b>Layer 1</b>: the ${T.layers[1].length} pairs from which one letter lands both robots on their shelters (or keeps one there against a wall). In the sweep, row a under letter d looks at row trans[a][d], with the columns permuted by chamber 1's moves, and asks "== 0".`
       : k < T.layers.length - 1 ? `<b>Layer ${k}</b>: ${T.layers[k].length} new pairs, ${T.layers.slice(0, k + 1).reduce((s, l) => s + l.length, 0)} of ${na * nb} so far. Four letters × 17 rows per layer, each a handful of vector instructions.`
       : `<b>Layer ${k}</b>, the last: every pair is reached. The start pair (0, 0) has value <b>${T.D[0]}</b>, two more than either robot alone needs: the table knows that the first letters help one robot and push the other into a wall. In the assembly the sweep would already have stopped at the layer that reached the start.`;
-    steps.push({ cap, lines: k === 1 ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] : [13, 14, 15, 16], draw(ctx) { drawTable(ctx, ctx.g, T.D, na, nb, TX, TY, cs, { upto: k, hot: T.layers[k], mark: k === T.layers.length - 1 ? [0] : [], rowLabel: 'cell of robot 0', colLabel: 'cell of robot 1' }); drawMaze(ctx, ctx.g, grid, ch, MX, MY, mcs, { labels: both, labelSize: 8, labelDy: 3 }); } });
+    steps.push({ cap, lines: k === 1 ? [1, 2, 3, 4, 5] : [7, 8, 9, 10], draw(ctx) { drawTable(ctx, ctx.g, T.D, na, nb, TX, TY, cs, { upto: k, hot: T.layers[k], mark: k === T.layers.length - 1 ? [0] : [], rowLabel: 'cell of robot 0', colLabel: 'cell of robot 1' }); drawMaze(ctx, ctx.g, grid, ch, MX, MY, mcs, { labels: both, labelSize: 8, labelDy: 3 }); } });
   }
   Anim('a2', { vb: '0 0 430 515', code: CODE, steps, ms: 1600 });
 })();
@@ -321,25 +321,21 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
   const CODE = [
     "# phase 1: every frontier state s -> its 8 candidates",
     "1:      mov     eax, [r9 + rsi*4]",
+    "        vpbroadcastd ymm0, [r9 + rsi*4]",
     "        movzx   ebx, byte ptr [r15 + H_M8 + rax]   # offsets that lead to s",
-    "        vmovd   xmm0, eax",
-    "        vpbroadcastd ymm0, xmm0",
+    "        popcnt  r12d, ebx                # how many are real",
     "        shl     ebx, 5",
     "        vpaddd  ymm0, ymm0, [r13 + rbx]  # s + LUTOFF[mask]",
     "        vmovdqu [r11 + rdx*4], ymm0",
-    "        shr     ebx, 5",
-    "        movzx   ebx, byte ptr [r15 + H_CNT8 + rbx]",
-    "        add     edx, ebx                 # popcount: how many are real",
-    "# phase 2: keep the unreached, no branch on the data",
-    "2:      mov     eax, [r11 + rsi*4]",
+    "        add     edx, r12d",
+    "# phase 2: keep the unreached, no branch on the data (4x unrolled)",
+    "2:      mov     eax, [r12 + rdx*4]",
     "        movzx   ebx, word ptr [rdi + rax*2]",
-    "        cmp     ebx, INF16",
-    "        sete    r12b                     # new?",
-    "        cmovz   ebx, ecx                 # value := layer",
+    "        cmp     ebx, INF16               # CF clear only if unreached",
+    "        cmovae  ebx, ecx                 # value := layer",
     "        mov     word ptr [rdi + rax*2], bx",
     "        mov     [r10 + r8*4], eax        # written always ...",
-    "        movzx   r12d, r12b",
-    "        add     r8d, r12d                # ... kept only if new",
+    "        sbb     r8d, -1                  # ... kept only if new",
   ];
   const pathKeys = X.path.map(c => K(...C.cells[c]));
   const posLab = new Map(X.path.map((c, p) => [K(...C.cells[c]), p]));
@@ -358,10 +354,10 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
     const last = k === T.layers.length - 1;
     steps.push({ cap: last ? `<b>Layer ${k}, done.</b> The start pair (0, 0) gets <b>${T.D[0]}</b>; the exact cell × cell table says ${E.D[0]}, the maze's answer with all three robots is ${S2.res.answer}. On the input the collapsed table of the 1151-cell pair has 305 × 425 positions instead of 1.3 million cell pairs and reads 537 at the start, against a true 539.`
       : `<b>Layer ${k}</b> of the backward BFS over position × position (rows: chamber 0's ${X.n} positions, columns: chamber 1's ${Y.n}). Phase 1 writes each frontier state's 8 candidate neighbours; phase 2 keeps the unreached ones. ${T.layers.slice(0, k + 1).reduce((s, l) => s + l.length, 0)} of ${X.n * Y.n} reached.`,
-      lines: last ? [] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20], draw(ctx) { drawTable(ctx, ctx.g, T.D, X.n, Y.n, 50, 40, 16, { upto: k, hot: T.layers[k], mark: last ? [0] : [], rowLabel: 'position of robot 0', colLabel: 'position of robot 1' }); } });
+      lines: last ? [] : [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16], draw(ctx) { drawTable(ctx, ctx.g, T.D, X.n, Y.n, 50, 40, 16, { upto: k, hot: T.layers[k], mark: last ? [0] : [], rowLabel: 'position of robot 0', colLabel: 'position of robot 1' }); } });
   }
-  steps.push({ cap: `<b>The band, on the input's big pair.</b> 305 × 425 positions; the search never strays far from the diagonal (both robots about equally far along), so the BFS is confined to a band of half-width 170 around it, 65% of the states. The ring just outside it (red) is pre-seeded with the shortest common supersequence of the two remaining paths, a lower bound from a bit-parallel LCS, and those seeds join the BFS at their own layer, so every in-band value is still a lower bound. Cells beyond the ring return no bound.`, lines: [], draw(ctx) {
-    const g = ctx.g, sx = 0.95, x0 = 60, y0 = 30, W = 425 * sx, H = 305 * sx, w = 170 * sx;
+  steps.push({ cap: `<b>The band, on the input's big pair.</b> 305 × 425 positions; the search never strays far from the diagonal (both robots about equally far along), so the BFS is confined to a band of half-width 159 around it, 61% of the states. The ring just outside it (red) is pre-seeded with the shortest common supersequence of the two remaining paths, a lower bound from a bit-parallel LCS, and those seeds join the BFS at their own layer, so every in-band value is still a lower bound. Cells beyond the ring return no bound.`, lines: [], draw(ctx) {
+    const g = ctx.g, sx = 0.95, x0 = 60, y0 = 30, W = 425 * sx, H = 305 * sx, w = 159 * sx;
     g.appendChild(ctx.el('rect', { x: x0, y: y0, width: W, height: H, fill: 'var(--bg)', stroke: 'var(--line)' }));
     const band = `M${x0} ${y0} L${x0 + w} ${y0} L${x0 + W} ${y0 + H - w * H / W} L${x0 + W} ${y0 + H} L${x0 + W - w} ${y0 + H} L${x0} ${y0 + w * H / W} Z`;
     g.appendChild(ctx.el('path', { d: band, fill: 'rgba(79,209,197,.14)', stroke: 'var(--acc2)', 'stroke-width': 1 }));
@@ -369,7 +365,7 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
     g.appendChild(ctx.el('path', { d: `M${x0} ${y0 + w * H / W} L${x0 + W - w} ${y0 + H}`, stroke: 'var(--acc3)', 'stroke-width': 3, 'stroke-dasharray': '3 3', fill: 'none', opacity: .8 }));
     g.appendChild(ctx.el('circle', { cx: x0 + 3, cy: y0 + 3, r: 4, fill: 'var(--acc)' })); ctx.text(g, x0 + 10, y0 + 14, 'start (0, 0)', 'note hot');
     g.appendChild(ctx.el('circle', { cx: x0 + W - 3, cy: y0 + H - 3, r: 4, fill: 'var(--acc2)' })); ctx.text(g, x0 + W - 10, y0 + H - 8, 'shelters (304, 424)', 'note', { 'text-anchor': 'end', fill: 'var(--acc2)' });
-    ctx.text(g, x0 + W / 2, y0 + H / 2 + 4, 'BFS: 84 000 states', 'lbl b', { 'text-anchor': 'middle' });
+    ctx.text(g, x0 + W / 2, y0 + H / 2 + 4, 'BFS: 79 000 states', 'lbl b', { 'text-anchor': 'middle' });
     ctx.text(g, x0 + W - 60, y0 + 50, 'no bound', 'note', { 'text-anchor': 'middle' }); ctx.text(g, x0 + 60, y0 + H - 45, 'no bound', 'note', { 'text-anchor': 'middle' });
     ctx.text(g, x0 + W + 12, y0 + 110, 'ring: seeds =', 'note', { fill: 'var(--acc3)' }); ctx.text(g, x0 + W + 12, y0 + 124, 'SCS of the two', 'note', { fill: 'var(--acc3)' }); ctx.text(g, x0 + W + 12, y0 + 138, 'remaining paths', 'note', { fill: 'var(--acc3)' });
     ctx.text(g, x0 + W / 2, y0 + H + 16, 'position of robot 1 (425)', 'note', { 'text-anchor': 'middle' });
@@ -404,7 +400,7 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
     "        cmovne  edx, edi",
     "        cmp     ebx, edx",
     "        jae     .Las_next             # not an improvement",
-    "        call    heur",
+    "        call    [r15 + H_HFN]         # h, chosen per maze",
     "        add     eax, ebx              # f2",
     "        ...  push the node, head[f2] = node",
     "        cmp     eax, r14d",

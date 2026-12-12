@@ -1,4 +1,4 @@
-# AoC 2026 Day 1 "Dusty Shed" -- x86-64 AVX2, GNU as (Intel syntax)
+# AoC 2026 Day 1 "Dusty Shed" -- x86-64 AVX2 + AVX-512 VNNI, GNU as (Intel syntax)
 #
 #   void solve(const char *buf, size_t len, uint64_t out[2]);
 #
@@ -8,8 +8,8 @@
 #
 # Pipeline
 #   1. zero a 1024 x u16 histogram
-#   2. parse 16 IDs per iteration: two 32-byte loads, bytes-'0', pmaddubsw
-#      [100,10,1,0] -> pmaddwd [1,1] -> 8 dwords each, packusdw -> 16 words,
+#   2. parse 16 IDs per iteration: one 64-byte load, one vpdpbusd (VNNI) with
+#      [100,10,1,0] onto a -48*111 bias -> 16 dword IDs, vpmovdw -> 16 words,
 #      pull them into GPRs with movq/pextrq + shifts, inc hist[id]
 #      (the scatter is bound by the store-buffer commit rate, 1 line/cycle)
 #   3. one pass over the histogram building 16-bit keys
@@ -28,12 +28,12 @@ c_ascii0:   .fill 32, 1, 0x30
 c_mul:      .rept 8
             .byte 100, 10, 1, 0
             .endr
-c_ones16:   .fill 16, 2, 1
 c_idx16:    .short 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 c_16w:      .fill 16, 2, 16
 c_63w:      .fill 16, 2, 63
 c_1024w:    .fill 16, 2, 1024
 c_minadj:   .fill 8, 4, 0xFFFF0000
+c_bias:     .long -48 * 111
 
         .bss
         .p2align 6
@@ -110,22 +110,19 @@ solve:
         jb      1b
 
         # ---- 2. parse + scatter, 16 ids per iteration ----
-        vmovdqa ymm1, ymmword ptr [rip + c_ascii0]
-        vmovdqa ymm2, ymmword ptr [rip + c_mul]
-        vmovdqa ymm3, ymmword ptr [rip + c_ones16]
-        vmovdqu ymmword ptr [rdi + rsi], ymm1      # 64 bytes of '0' -> id 0
-        vmovdqu ymmword ptr [rdi + rsi + 32], ymm1
+        # One VNNI vpdpbusd per 64 bytes: each dword lane "ddd\n" (ASCII, unsigned)
+        # times the signed bytes (100, 10, 1, 0), accumulated onto -48*111, is the ID:
+        # the '0' bias of the three digits folds into the accumulator.
+        vpbroadcastd zmm2, dword ptr [rip + c_mul]
+        vpbroadcastd zmm3, dword ptr [rip + c_bias]
+        vpbroadcastb zmm1, byte ptr [rip + c_ascii0]
+        vmovdqu64 zmmword ptr [rdi + rsi], zmm1    # 64 bytes of '0' -> id 0
         xor     r8d, r8d
         .p2align 4
-2:      vmovdqu ymm0, ymmword ptr [rdi + r8]
-        vmovdqu ymm4, ymmword ptr [rdi + r8 + 32]
-        vpsubb  ymm0, ymm0, ymm1
-        vpsubb  ymm4, ymm4, ymm1
-        vpmaddubsw ymm0, ymm0, ymm2                # w0 = d0*100 + d1*10, w1 = d2
-        vpmaddubsw ymm4, ymm4, ymm2
-        vpmaddwd ymm0, ymm0, ymm3                  # 8 dword ids
-        vpmaddwd ymm4, ymm4, ymm3
-        vpackusdw ymm0, ymm0, ymm4                 # 16 word ids (order irrelevant)
+2:      vmovdqu8 zmm0, zmmword ptr [rdi + r8]
+        vmovdqa64 zmm4, zmm3
+        vpdpbusd zmm4, zmm0, zmm2                  # 16 dword ids
+        vpmovdw ymm0, zmm4                         # 16 word ids
         vextracti128 xmm4, ymm0, 1
         vmovq   rax, xmm0
         SCATTER4

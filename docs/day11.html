@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Day 11: Sprawling Warehouse, in AVX2</title>
+<title>Day 11: Sprawling Warehouse, in AVX-512</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
@@ -12,8 +12,8 @@
   <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day06.html">Day 6</a><a href="day07.html">Day 7</a><a href="day08.html">Day 8</a><a href="day09.html">Day 9</a><a href="day10.html">Day 10</a><a class="cur" href="day11.html">Day 11</a><a href="day12.html">Day 12</a></nav>
 </div></header>
 <main>
-<h1>Day 11: Sprawling Warehouse <small>which integers does a 184-line program of shifts and reflections send to 2026? 1.4·10<sup>14</sup> of them, in 116 968 intervals, found by running the program backwards. 146 µs.</small></h1>
-<p><span class="pill a">day11.S</span><span class="pill t">AVX2</span><span class="pill t">no libc</span><span class="pill">700 lines</span></p>
+<h1>Day 11: Sprawling Warehouse <small>which integers does a 184-line program of shifts and reflections send to 2026? 1.4·10<sup>14</sup> of them, 116 968 intervals' worth. Run backwards from 2026 and forwards from the start until the two meet, then count. 4.4 µs.</small></h1>
+<p><span class="pill a">day11.S</span><span class="pill t">AVX2</span><span class="pill t">AVX-512F</span><span class="pill t">AVX-512BW</span><span class="pill t">AVX-512DQ</span><span class="pill t">BMI2</span><span class="pill t">no libc</span><span class="pill">1360 lines</span></p>
 
 <p class="lede">The warehouse software is a program for a machine with one register. Every line is <code>acc = acc + X</code> or <code>acc = X - acc</code>, optionally guarded by <code>if acc &lt; Y</code> or <code>if acc &gt; Y</code>. Part 1 runs it on 2026. Part 2 asks the reverse question: how many starting values, over all the integers, end at 2026? For the example that is 40 values between 412 and 507. For the puzzle input it is 142 616 960 451 768, so nothing that enumerates starting values can work; the answer has to be produced as a set of intervals, and the program has to be run backwards to get it.</p>
 
@@ -22,36 +22,74 @@
 <div id="a1"></div>
 
 <h2>2. Backwards, as intervals</h2>
-<p>Forwards, the program is a piecewise map, and a first attempt at part 2 followed the pieces: split the line of starting values wherever a condition's outcome changes, track the affine map on each piece, and read off the pieces that reach 2026. On the example that gives the 40 answers at once. On the puzzle input it never finishes: the pieces double at almost every conditional, and they have to, because the final answer contains runs of over 10<sup>9</sup> consecutive starting values that all end at the same place, and a map of slope ±1 can only do that with a separate piece for each of them.</p>
-<p>Backwards there is no such explosion. Start with the set {2026} and ask, for the last instruction, which values the accumulator could have held before it: on the side of Y where the instruction ran, the preimages of the set under the translation or reflection; on the other side, the set itself. Both are sets of intervals, and the two sides are complementary half-lines, so they never interleave and at most one pair of intervals touches. Repeat for every instruction up to the first. The set grows, but it grows as a set, not as a tree of histories: on the puzzle input it stays under 50 intervals for 150 instructions, then doubles a handful of times to 116 968. The count is the sum of the interval lengths.</p>
+<p>Forwards, the program is a piecewise map, and a first attempt at part 2 followed the pieces: split the line of starting values wherever a condition's outcome changes, track the affine map on each piece, and read off the pieces that reach 2026. On the example that gives the 40 answers at once. On the puzzle input it never finishes: the pieces double at almost every conditional, and they have to, because the final answer contains runs of over 10<sup>9</sup> consecutive starting values that all end at the same place, and a map of slope ±1 can only do that with a separate piece for each of them. (Over the first few instructions, though, the pieces are few; section 4 uses them there.)</p>
+<p>Backwards there is no such explosion. Start with the set {2026} and ask, for the last instruction, which values the accumulator could have held before it: on the side of Y where the instruction ran, the preimages of the set under the translation or reflection; on the other side, the set itself. Both are sets of intervals, and the two sides are complementary half-lines, so they never interleave and at most one pair of intervals touches. Repeat for every instruction up to the first. The set grows, but it grows as a set, not as a tree of histories: on the puzzle input it stays at a handful of intervals for the last 120 instructions, then doubles over the first 60 to 116 968. The count is the sum of the interval lengths.</p>
 <div id="a2"></div>
 
 <h2>3. The array and the transform</h2>
 <p>The assembly keeps the set as a sorted array of (lo, hi) qword pairs, but it does not store the values themselves. The array holds stored values v together with a transform T = (s, b), s = ±1, meaning the actual value is s·v + b. An unconditional instruction then costs nothing: backwards, <code>acc = acc + X</code> sets b ← b − X and <code>acc = X − acc</code> sets s ← −s, b ← X − b, and the 116 968 intervals stay where they are. Ninety-three of the 184 instructions are unconditional.</p>
-<p>A conditional instruction has to touch the array, and the point is to touch it as little as possible. The two parts of the result are each a half-line of the actual values, and because T is monotone each is a prefix or a suffix of the array, found with one binary search per part (the part that ran the instruction is also selected by a half-line, through T′ = f<sup>−1</sup> ∘ T). The skipped part A is copied unchanged into the other buffer; the ran part B is copied through g = T<sup>−1</sup> ∘ T′, which in stored coordinates is either a translation, <code>vpaddq</code> of a broadcast constant, two intervals per <code>ymm</code>, or a reflection, which also reverses the order: <code>vpermq 0x1B</code> flips the four qwords so that the last interval's (lo, hi) becomes the first interval's (hi, lo), and a <code>vpsubq</code> from the constant finishes the map. The one interval of each part that straddles Y is clipped afterwards, at the junction between the two parts, and merged if the two sides meet. Then the buffers swap.</p>
+<p>A conditional instruction has to touch the array, and the point is to touch it as little as possible. The two parts of the result are each a half-line of the actual values, and because T is monotone each is a prefix or a suffix of the array, found with one binary search per part (the part that ran the instruction is also selected by a half-line, through T′ = f<sup>−1</sup> ∘ T). The skipped part A is copied unchanged into the other buffer; the ran part B is copied through g = T<sup>−1</sup> ∘ T′, which in stored coordinates is either a translation, <code>vpaddq</code> of a broadcast constant, two intervals per <code>ymm</code>, or a reflection, which also reverses the order: <code>vpermq 0x1B</code> flips the four qwords so that the last interval's (lo, hi) becomes the first interval's (hi, lo), and a <code>vpsubq</code> from the constant finishes the map. The one interval of each part that straddles Y is clipped afterwards, at the junction between the two parts, and merged if the two sides meet. Then the buffers swap. A set of a single interval, which is what most conditional steps of the puzzle input see, skips all of this: both parts are clipped copies of it, computed in a dozen scalar instructions.</p>
 <p>The animation follows four instructions of the example in stored coordinates: a reflection that only touches T, a translation whose two parts overlap in the source and merge at the junction, another free step, and a reflection that reverses a five-interval part into the other buffer.</p>
 <div id="a3"></div>
 
+<h2>4. Meeting in the middle</h2>
+<p>The two directions are expensive at opposite ends of the program. Backwards, the set is tiny near the end and huge near the start; forwards, the pieces are few near the start and explode later. So part 2 runs both. The forward side starts from one piece, the whole line [−2<sup>62</sup>, 2<sup>62</sup>] with the map v → v, and takes instructions from the top; the backward side starts from {2026} and takes them from the bottom. Whichever is currently cheaper takes the next instruction (the forward side while 4 × pieces ≤ intervals; unconditional instructions are free on both sides), until they meet at some instruction j. On the example:</p>
+<table class="t">
+<tr><th>split after instruction j</th><th class="num">0</th><th class="num">1</th><th class="num">2</th><th class="num">3</th><th class="num">4</th><th class="num">5</th><th class="num">6</th><th class="num">7</th><th class="num">8</th><th class="num">9</th><th class="num">10</th><th class="num">11</th><th class="num">12</th></tr>
+<tr><td>forward pieces of instructions 1..j</td><td class="num">1</td><td class="num">2</td><td class="num">2</td><td class="num">4</td><td class="num">4</td><td class="num">8</td><td class="num">8</td><td class="num">16</td><td class="num">24</td><td class="num">24</td><td class="num">32</td><td class="num">48</td><td class="num">48</td></tr>
+<tr><td>backward intervals of instructions j+1..12</td><td class="num">19</td><td class="num">10</td><td class="num">10</td><td class="num">5</td><td class="num">5</td><td class="num">4</td><td class="num">4</td><td class="num">2</td><td class="num">2</td><td class="num">1</td><td class="num">1</td><td class="num">1</td><td class="num">1</td></tr>
+</table>
+<p>The example meets after instruction 2, with 2 pieces against 10 intervals; the puzzle input after instruction 24, with 236 pieces against 1 214 intervals, where running either side to the end would mean 116 968 intervals or millions of pieces.</p>
+<p>At the meeting, each piece is a domain interval D of starting values and a map f of slope ±1, and the values of D that end at 2026 are those with f(v) in the backward set S. Because f is a bijection, there are exactly |f(D) ∩ S| of them, and f(D) is an interval. With C(x) = the number of values of S up to x, that is C(b) − C(a − 1) for f(D) = [a, b], and the answer is the sum over the pieces. C comes from one prefix sum of the interval lengths: if interval i is the last one with lo ≤ x, then C(x) = min(x − hi<sub>i</sub> + P<sub>i</sub>, P<sub>i</sub>), with a sentinel interval in front for x below everything. Each piece costs two searches for i, so the meeting point trades pieces (two searches each) against intervals (copies on the backward side); the 4 : 1 weight was measured, and anything from 4 : 1 to 6 : 1 is equally fast.</p>
+
+<h2>5. The AVX-512 parts</h2>
+<p>The forward side and the meeting are written for AVX-512, eight pieces or eight searches per <code>zmm</code>. On the Ryzen a 512-bit operation is two 256-bit halves, so the wins come from the instructions rather than the width:</p>
+<ul>
+<li><strong>Forward split.</strong> The pieces are four arrays (lo, hi, m, c). For eight pieces, the split point t = m·(Y′ − c) + rh comes from one masked <code>vpsubq</code> per sign; <code>vpcmpq</code> into mask registers says which pieces have a low part, a high part, or both; <code>vpblendmq</code> picks each part's map. The order of the pieces does not matter to anyone, so each piece writes the part holding its lo back at its own index with aligned stores, and only the pieces that really split append their high part to a second stream, packed with <code>vpcompressq</code> into a register and stored plainly (compress straight to memory is slow on Zen 4). Unconditional instructions only update a lazy transform G applied after every piece.</li>
+<li><strong>Prefix sum.</strong> Eight intervals per step: <code>vpermt2q</code> separates the lo and hi qwords of two loads, and three <code>valignq</code>/<code>vpaddq</code> rounds turn the lengths into a running sum in-register.</li>
+<li><strong>The searches.</strong> Both ends of eight pieces at a time. The first probe and the next four levels only ever look at 2 × 16 entries of the array, held in four registers and looked up with <code>vpermi2q</code>; the remaining levels use <code>vpgatherqq</code>, run level by level over all the pieces so that the gathers of one level are independent (gathers in a dependency chain, one group of eight at a time, were 4 000 cycles slower). lo and hi are gathered straight from the interval array with a doubled index, so the prefix pass writes only P.</li>
+<li><strong>Parsing.</strong> <code>vpcmpeqb</code> against '\n' over 64 bytes at a time, walked with <code>tzcnt</code>/<code>blsr</code>, lists the line ends first, so that no line's parse waits on the previous one. Each number then takes one 16-byte load: a <code>vpcmpub</code> mask and <code>tzcnt</code> give its length, <code>vpshufb</code> right-aligns the digits, and <code>vpmaddubsw</code>, <code>vpmaddwd</code>, <code>vpackusdw</code>, <code>vpmaddwd</code> fold them into two 8-digit halves. Part 1 runs each instruction as soon as it is parsed.</li>
+</ul>
+
 <h2>What was slow</h2>
-<p>The forward piece-tracking solution, in Python, did not finish on the puzzle input in two minutes; the interval version of the same algorithm takes 231 ms in Python and 146 µs in assembly (best of 3001 harness calls; 150 µs in a tight loop, 224 µs cold).</p>
+<p>Times are the harness's best of 3001 calls, pinned to one core of the AMD Ryzen 7 255 (Zen 4, up to 5.0 GHz); cycle and instruction counts are from the hardware counters, best of 20 001 calls.</p>
 <table class="t">
 <tr><th>Version</th><th>Approach</th><th class="num">time</th></tr>
 <tr><td>Python, forward</td><td>Pieces of the start line, split at every condition. Exponential on the puzzle input.</td><td class="num">&gt; 120 s</td></tr>
-<tr><td>Python, backward</td><td>Preimages of {2026} as merged intervals, a sort per instruction.</td><td class="num">231 ms</td></tr>
-<tr><td>day11.S</td><td>The same set with the transform held in two registers, binary-searched parts and AVX2 copies into a second buffer.</td><td class="num">146 µs</td></tr>
+<tr><td>Python, backward</td><td>Preimages of {2026} as merged intervals, a sort per instruction.</td><td class="num">266 ms</td></tr>
+<tr><td>day11.S, backward only</td><td>The previous version (146 µs on the Intel Core Ultra X7 358H it was written for): sections 2 and 3 run to instruction 1, about 720 000 intervals copied in all. 1.74 million instructions, 572 000 cycles.</td><td class="num">116 µs</td></tr>
+<tr><td>day11.S</td><td>Meeting in the middle, AVX-512 forward side and searches. 62 000 instructions, 21 000 cycles.</td><td class="num">4.4 µs</td></tr>
 </table>
-<p>About 720 000 intervals are copied in all, 16 bytes read and 16 written each, and that is where the 146 µs go: roughly one cycle per interval, which is the rate the two 1.9 MB buffers can be streamed through L2. The copy is already the minimum for a two-buffer scheme. The next step, not taken, would keep the larger of the two parts in place and copy only the smaller one to its free side, which halves the traffic on the big steps but needs the array to float inside its buffer and a reversed copy that may overlap its own source.</p>
+<p>The backward-only version spent nearly all its time copying the big late sets; the meeting removes those steps entirely, and the rest of the gain came step by step: a branch-free search and vector prefix sum (10 → 7.4 µs), gathers run level by level (−4 000 cycles), the AVX-512 forward split (−4 000), the single-interval path, the register tables for the top search levels (−3 500), unordered pieces with aligned stores (−1 500), part 1 folded into the parse with aligned hot loops (−1 000), and the line-parallel parse (−1 600). Where the 21 000 cycles go now:</p>
+<table class="t">
+<tr><th>Phase</th><th>Work</th><th class="num">cycles</th></tr>
+<tr><td>parse + part 1</td><td>184 lines, 275 numbers; 19 500 instructions at 4.2 per cycle</td><td class="num">4 600</td></tr>
+<tr><td>the two sides</td><td>14 forward conditional steps (641 piece-steps), 77 backward ones (58 on a single interval, 2 600 intervals copied)</td><td class="num">7 500</td></tr>
+<tr><td>prefix sum</td><td>1 214 intervals</td><td class="num">1 600</td></tr>
+<tr><td>searches</td><td>472 searches over 1 215 entries, 6 gather levels each</td><td class="num">7 100</td></tr>
+</table>
+<p>The searches are gather-bound (a <code>vpgatherqq</code> of eight works out to roughly 11 cycles here). The forward split runs at about one instruction per cycle, 26 cycles per eight pieces even with its stores removed, for reasons the counters did not show.</p>
+<p><strong>What did not work</strong>, each measured on the same core and reverted:</p>
+<ul>
+<li><strong>Vector digit parsing with a serial cursor.</strong> Before the line ends were found up front, the 16-byte digit kernel cut the parse from 24 800 to 15 800 instructions but made it slower, 6 100 → 6 800 cycles: each number's length came out of a mask and a <code>tzcnt</code>, and the next number's load waited on it, while the scalar digit loop's branches are predicted and never wait. Conversely, the line split with the scalar digit loop is 6 500 cycles; only the combination reaches 4 600.</li>
+<li><strong>A scalar branch-free search</strong> (unrolled, both ends interleaved, entered through a jump table): latency-bound at about 1.8 instructions per cycle; the per-group gather version was 2 000 cycles faster, and the level-by-level one 6 000.</li>
+<li><strong>Six register-table levels</strong> (L padded to a power of two, the top 63 probes as an implicit tree in eight registers): one gather level fewer, but no faster (21 100–21 600 cycles against 21 100–21 300), and the padding would have halved the interval capacity.</li>
+<li><strong>512-bit backward copies</strong> (four intervals per <code>zmm</code>, a full eight-qword <code>vpermq</code> reverse, masked tails): 12% fewer instructions, no change in cycles.</li>
+<li><strong>Smaller things:</strong> unmasked stores in the forward split, a one-add carry chain in the prefix sum: no change. Hot-loop alignment did matter: the same code varied by 1 500 cycles with layout, so the main loops are aligned to 32 bytes.</li>
+</ul>
 
 <h2>Why it is fast</h2>
 <ul>
-<li><strong>Work backwards from the answer.</strong> Forwards the function has more pieces than can be enumerated; backwards the set of preimages is a few thousand intervals until the very end, and its size is the answer's complexity, not the program's.</li>
+<li><strong>Work from both ends.</strong> Forwards the function has more pieces than can be enumerated, backwards the preimages grow to 116 968 intervals, but each is small where the other is big. Meeting after 24 instructions leaves 236 pieces and 1 214 intervals, and the count over them is two searches per piece.</li>
 <li><strong>Keep the transform, not the data.</strong> Half the instructions are a translation or a reflection of the whole set. Two registers hold the sign and the offset, and nothing is copied.</li>
 <li><strong>Half-lines are prefixes.</strong> Both parts of a conditional step are contiguous runs of the sorted array, so there is no per-interval test: two binary searches, then straight copies.</li>
 <li><strong>Two sides never interleave.</strong> The ran and skipped sides are complementary half-lines, so the result is one part followed by the other, with one clip and one possible merge at the junction, and no merge pass.</li>
 <li><strong>A reflection is a permute.</strong> Reversing the order and swapping lo with hi is the same qword permutation, <code>vpermq 0x1B</code>, so a reflected part costs the same as a translated one.</li>
+<li><strong>Order is free.</strong> Nothing reads the forward pieces in order, so they are split in place with aligned stores and only the split-off parts are compressed, with mask registers doing all the selection.</li>
+<li><strong>Keep dependency chains short.</strong> Gathers run level by level across all pieces instead of piece by piece, the top search levels are register lookups, and lines parse independently once their ends are known.</li>
 </ul>
 
-<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+<footer>Solutions written by Claude via Claude Code; benchmarked on an AMD Ryzen 7 255 (Zen 4). <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
 </main>
 
 <script src="anim.js"></script>
@@ -266,8 +304,8 @@ console.assert(JSON.stringify(EMU[EMU.length - 1].after.map(([lo, hi]) => { cons
     "        dec     r10                      # touching: merge",
     "        xchg    r13, r15                 # swap the buffers",
     "",
-    "# the answer: sum(hi) - sum(lo) + n",
-    "        vpaddq  ymm0, ymm0, [r8]",
+    "# at the meeting: P = running sum of the lengths",
+    "        valignq zmm4, zmm3, zmm23, 7     # (and 6, 4): in-register scan",
   ];
   const X0 = 58, W = 66, G = 4, YT = 18, YC = 66, YV = 104, YO = 162;
   // instructions 6, 5, 4, 3 (1-based) in the order the backward pass meets them
@@ -333,7 +371,7 @@ console.assert(JSON.stringify(EMU[EMU.length - 1].after.map(([lo, hi]) => { cons
     steps.push({ cap: `<b>After the swap</b> the new array is the current one, with its actual values ${r.after.length <= 5 ? r.after.map(iv => span(act(r.s0, r.b0, iv))).join(', ') : 'as in the previous animation'}; the old buffer is free for the next conditional step.`, lines: [],
       draw(ctx) { scene(ctx, r.s0, r.b0, r.after, B1); } });
   });
-  steps.push({ cap: `<b>And so on to instruction 1.</b> On the example the array ends with 19 intervals; the answer is the sum of hi − lo + 1 over them, computed as (sum of all hi) − (sum of all lo) + n with <code>vpaddq</code> over the array: 40. On the puzzle input the same loop ends with 116 968 intervals holding 142 616 960 451 768 values.`, lines: [35, 36], draw(ctx) {} });
+  steps.push({ cap: `<b>And so on.</b> Run to instruction 1, the example's array ends with 19 intervals holding 40 values, and on the puzzle input with 116 968 intervals holding 142 616 960 451 768. The assembly stops much earlier, where the forward side meets it (section 4): there it builds the running sum of the interval lengths and counts with two searches per forward piece.`, lines: [35, 36], draw(ctx) {} });
   Anim('a3', { vb: '0 0 760 200', code: CODE, setup() {}, steps, ms: 3600 });
 })();
 </script>

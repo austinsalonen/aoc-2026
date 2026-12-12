@@ -1,4 +1,9 @@
-# day12.S -- AoC 2026 day 12 "Warped Workshop", x86-64 AVX2, no libc.
+# day12.S -- AoC 2026 day 12 "Warped Workshop", x86-64 AVX-512 (Zen 4), no libc.
+#
+# Written for an AMD Ryzen 7 255 (Zen 4): AVX-512 F/BW/VL/VBMI on ymm registers
+# (vpternlogd, valignd, vpermi2b/vpermb, mask registers, kmovd to memory), BMI1/2.
+# Zen 4 runs 512-bit ops as two 256-bit halves, so the vector work stays at ymm width
+# but uses the new instructions and all 32 vector registers.
 #
 # Exports the aoc.h contract: day12_load / day12_solve / day12_free.
 #
@@ -13,8 +18,11 @@
 # is the n x n arrangement of level k-1 blocks, with the facing doors of neighbouring
 # blocks one step apart.  Level 0 is the mundane room: a breadth-first search inside
 # the room from each door gives the door-to-door distances, run bit-parallel on the
-# whole room at once (one dword per row, 24 rows in three ymm registers, a step is a
-# shift each way plus a lane rotation each way, AND floor, AND NOT visited).
+# whole room at once (one dword per row, 24 rows in three ymm registers, interleaved
+# so that a row's neighbours above and below are mostly the same lane of another
+# register; a step is a shift each way, two valignd, two vpternlogd per register).
+# The table is symmetric and a search that reached door a already knows a's
+# component, so most searches stop early or never run.
 #
 # For the levels above, the schematic is a maze: inside every block the doors that
 # can reach another door of the block are only the four middle ones, and the graph
@@ -24,7 +32,7 @@
 # sum of the corresponding level k-1 entries plus one step per junction crossed.
 # Those sequences, the routes, depend only on which door pairs are connected, so they
 # are built once from the connectivity pattern and reused: level k for all room
-# types is 2150 qword adds on the puzzle input.  The pattern is checked after every
+# types is 2150 qword adds on the puzzle input, run from a flat program of records.  The pattern is checked after every
 # level and the routes rebuilt if it changed (the example changes it once).  Both
 # assumptions are verified while the routes are built: a path reaching the outer
 # wall anywhere but a middle door, or a junction seen twice, is an error, never a
@@ -35,14 +43,16 @@
 # connects them, and for each door whether it is still alive.  Dead ends are peeled
 # off bit-parallel: a door stays alive while its connected group inside the cell has at
 # least two doors whose junctions are alive (a junction is alive when both its doors
-# are; the outer wall counts as alive), and a round of that over the whole grid is ~250
-# vector instructions.  Some 20 rounds leave the paths between the middle doors and
-# nothing else (plus any cycle, which is what makes the model fail).  A breadth-first
-# search over the remaining junctions from each middle door then records for every
-# junction its parent and the (room type, door in, door out) of the crossing; the
-# route between two middle doors of one tree is read off the parent chains up to
-# their meeting junction, and if both chains arrive there through the same cell the
-# two crossings of that cell become the one direct crossing.
+# are; the outer wall counts as alive), and a round of that over the whole grid is
+# ~120 instructions, almost all vpternlogd, with the alive bitmaps held in ymm16-27.
+# Some 20 rounds leave the paths between the middle doors and nothing else (plus any
+# cycle, which is what makes the model fail).  A depth-first search over what is left
+# from the first live middle door keeps its path from the root (one crossing, room
+# type / door in / door out, per cell); reaching another middle door, the path is
+# that route.  Along a corridor the next cell comes from one table load (FIRSTF), so
+# the walk is not a chain of dependent lookups.  The route between two non-root
+# middle doors is read off their two routes from the root: they agree up to a cell
+# both leave by different doors, which becomes one direct crossing, then the tails.
 #
 # Handle layout (one anonymous mmap, page aligned, zero filled, prefaulted):
 #   [0]        maplen, text bytes, n, n^2, junction count, room count, root, n/2,
@@ -50,25 +60,49 @@
 #   [0x60]     DOORPOS  per door: dword offset and bit of the door cell in a bitmap
 #   [0x100]    NAMEMAP  256 bytes, room name -> index, 0xFF unknown
 #   [0x200]    DOORBIT  per door: the door cell as a 24-row bitmap (96 bytes)
-#   [0x380]    TMASK    per door: the other three doors' bitmap
+#   [0x380]    TMASK    per door: the later doors' bitmap, in the level-0 layout
 #   [0x500]    STASH    96 bytes, a frontier spilled for the rare door test
+#   [0x560]    DOORPOSI DOORPOS for the level-0 layout
+#   [0x580]    FTAB     16 signed bytes: FIRSTF of an exit mask (by its lowest door)
+#   [0x5C0]    TROUTE   per middle door: pool offset and length of its route from the
+#                       root of the current search; [0x5E0] the root's index,
+#                       [0x5E8] the stamp base of the room type, [0x5F0] PROG's end;
+#                       [0x5A0] the fill list's length, [0x5A8] levels that run it,
+#                       [0x5B0] the four middle doors as (cell, door), words
 #   [0x600]    PLANES   10 x 96 bytes: the pair bitmaps and the alive-door bitmaps
 #   [0xA00]    CONST    4 x 96 bytes: row 0, row n-1, column 0, column n-1 bitmaps
 #   [0xB80]    PAIRB    per room type a byte: which of the six door pairs it connects
+#   [0xC00]    CP_W*    4 x 96 bytes: CONST's four sides without their middle door
+#   [0xD80]    GMT      per door a 64-byte table: GM of each room type for that door
+#   [0xE80]    DOORBITI DOORBIT in the level-0 layout
 #   [0x1000]   REC      per room type 1 KiB: its recursive diagram as room indices
-#   [0x11000]  OPEN     per room type 128 bytes: floor bitmap, one dword per row
+#   [0x11000]  OPEN     per room type 128 bytes: floor bitmap, one dword per row, in the
+#                       level-0 layout: row 3i + j is dword 8j + i (see level 0)
 #   [0x13000]  DA, DB   per room type 4 x 4 qwords of door distances, two levels
 #   [0x17000]  GM       per room type 4 bytes: for each door, the bitmask of the
 #                       doors it is connected to (itself included), 0 if none
 #   [0x17100]  PAT      per room type a word: the 16-bit connectivity pattern
 #   [0x17200]  ROUTES   per room type 6 x (dword offset, dword count, qword const)
-#   [0x19000]  CELLJ    per cell its 4 junction ids (words)
-#   [0x1B000]  JINC     per junction its 2 incidences (word cell*4+door, 0xFFFF none)
-#   [0x1D000]  VIS, PAR, PC, ERC, QUEUE, MARK   a word per junction each
+#   [0x1D000]  VIS      a word per junction: the stamp of the search that reached it
+#   [0x1E000]  PATH     the search's current path from the root, a crossing per word
+#   [0x1F000]  FIRSTF   per (cell, door) a signed byte: for the first door that entering
+#                       the cell by that door leads on to, the (cell, door) across it,
+#                       minus cell*4: -4n+1, 4n, -1 or 6
 #   [0x23000]  ALIVE    per cell a byte: its doors still alive after the peeling
-#   [0x23400]  PAIRC    per cell a byte: PAIRB of its room
+#   [0x23400]  EXITS    per (cell, door) a byte: the alive doors that entering the cell
+#                       by that door leads on to
 #   [0x24000]  RPOOL    route entries: words indexing the 64 x 16 qwords of DA/DB
-#   [0xA4000]  TEXT     the input followed by >= 64 zero bytes
+#   [0xA4000]  CJN      per (cell, door) a dword: its junction, and in the high word the
+#                       (cell, door) on the junction's other side (0xFFFF: outer wall)
+#   [0xA8000]  QUEUE    the junction search's stack: per open cell its exits left (byte),
+#                       type*16 + entry door*4 (word at +2), cell*4 (word at +4),
+#                       its depth on the path (word at +6)
+#   [0xAC000]  PROG     the level program: the fill list (words: table offsets of the
+#                       pairs with no route, which must read infinity), then at +0x800
+#                       per routed (room type, door pair) a 16-byte record (crossings / 4
+#                       rounded up, the two table offsets, the constant) and the
+#                       crossings as byte offsets into DA/DB, padded with offset 0
+#   [0x12F000] TEXT     the input followed by >= 64 zero bytes
 #
 # Debug builds: -Wa,--defsym,DBG_LEVELS=k stops after k levels (DB then holds level k,
 # DA level k-1); -Wa,--defsym,DBG_PHASE=1/2/3 returns after the parse, the room
@@ -103,11 +137,17 @@
         .set    H_STAMP,    72
         .set    H_HB,       80
         .set    H_TERM,     88
-        .set    H_SBASE,    96
+        .set    H_SBASE,    0x5E8
+        .set    H_PEND,     0x5F0
+        .set    H_FILLN,    0x5A0                   # entries in the fill list
+        .set    H_FILLLV,   0x5A8                   # levels that still run it
+        .set    PROG_REC,   0x800                   # the records start here; the fill list before
         .set    DOORPOS,    0x60
         .set    NAMEMAP,    0x100
         .set    DOORBIT,    0x200
-        .set    TMASK,      0x380
+        .set    TMASK,      0x380                   # level-0 layout (rows interleaved)
+        .set    DOORBITI,   0xE80                   # DOORBIT in the level-0 layout
+        .set    DOORPOSI,   0x560                   # DOORPOS in the level-0 layout
         .set    STASH,      0x500
         .set    PL_TB,      0x600                   # the ten bitmaps, 96 bytes each
         .set    PL_TL,      0x660
@@ -124,6 +164,10 @@
         .set    CP_COL0,    0xAC0
         .set    CP_COLLAST, 0xB20
         .set    PAIRB,      0xB80
+        .set    CP_WT,      0xC00                   # the outer wall but its middle doors, per side
+        .set    CP_WB,      0xC60
+        .set    CP_WL,      0xCC0
+        .set    CP_WR,      0xD20
         .set    REC,        0x1000
         .set    REC_SH,     10
         .set    OPEN,       0x11000
@@ -135,19 +179,23 @@
         .set    R_OFF,      0
         .set    R_CNT,      4
         .set    R_CONST,    8
-        .set    CELLJ,      0x19000
-        .set    JINC,       0x1B000
+        .set    H_TINC,     0x5B0                   # the middle doors as (cell, door), 4 words
         .set    VIS,        0x1D000
-        .set    PAR,        0x1E000
-        .set    PC,         0x1F000
-        .set    ERC,        0x20000
-        .set    QUEUE,      0x21000
-        .set    MARK,       0x22000
+        .set    PATH,       0x1E000
+        .set    FIRSTF,     0x1F000                 # per (cell, door): first exit's far side - cell*4
+        .set    FTAB,       0x580                   # FIRSTF by exit mask, 16 signed bytes
+        .set    TROUTE,     0x5C0                   # per middle door: its route from the root (offset, count)
+        .set    TROOT,      0x5E0
         .set    ALIVE,      0x23000
-        .set    PAIRC,      0x23400
+        .set    EXITS,      0x23400
+        .set    GMT,         0xD80                   # GM transposed: per door a 64-byte table by room type
         .set    RPOOL,      0x24000
         .set    RPOOL_CAP,  0x40000
-        .set    TEXT,       RPOOL + 2 * RPOOL_CAP
+        .set    CJN,        RPOOL + 2 * RPOOL_CAP   # per (cell, door): junction | other side << 16
+        .set    QUEUE,      CJN + 0x4000            # the search's stack of open cells
+        .set    PROG,       QUEUE + 0x4000          # the level program
+        .set    PROG_CAP,   2 * RPOOL_CAP + MAX_TYPES * 6 * 24
+        .set    TEXT,       (PROG + PROG_CAP + 0xFFF) & ~0xFFF
 
         .set    TOP,        0
         .set    BOT,        1
@@ -283,12 +331,6 @@ day12_solve:
         add     rdi, 32
         dec     ecx
         jnz     3b
-        lea     rdi, [r14 + MARK]
-        mov     ecx, 0x1000 / 32
-4:      vmovdqa [rdi], ymm1
-        add     rdi, 32
-        dec     ecx
-        jnz     4b
         lea     rdi, [r14 + PAT]
         vmovdqa [rdi], ymm1
         vmovdqa [rdi + 32], ymm1
@@ -363,6 +405,8 @@ day12_solve:
         mov     edx, -1
         bzhi    edx, edx, r13d                  # the n low bits
         mov     ecx, r13d
+        lea     r11, [rip + rowpos]
+        xor     r10d, r10d                      # row
 6:      vmovdqu ymm0, [r8]
         vpcmpeqb ymm1, ymm0, ymm14              # floor
         vpcmpeqb ymm2, ymm0, ymm13              # wall
@@ -372,14 +416,15 @@ day12_solve:
         andn    esi, esi, edx                   # a cell that is neither
         jnz     .Lerr1
         and     eax, edx
-        mov     [rdi], eax
+        movzx   esi, byte ptr [r11 + r10]
+        mov     [rdi + rsi], eax
+        inc     r10d
         movzx   eax, byte ptr [r8 + r13]
         cmp     al, '\n'
         je      7f
         test    al, al                          # the last row may end the file
         jnz     .Lerr1
 7:      lea     r8, [r8 + r13 + 1]
-        add     rdi, 4
         dec     ecx
         jnz     6b
         inc     r15d
@@ -405,56 +450,33 @@ day12_solve:
         je      .Lerr4
         mov     [r14 + H_ROOT], rax
 
-# ---- names to room indices, 32 cells at a time: NAMEMAP is six 16-byte tables, one
-# per high nibble 2..7, so vpshufb on the low nibble and a blend per table does it
-        vmovdqa ymm8, [rip + nib_lo]
-        vmovdqa ymm9, [rip + nib_hi]
-        vbroadcasti128 ymm10, [r14 + NAMEMAP + 0x20]
-        vbroadcasti128 ymm11, [r14 + NAMEMAP + 0x30]
-        vbroadcasti128 ymm12, [r14 + NAMEMAP + 0x40]
-        vbroadcasti128 ymm13, [r14 + NAMEMAP + 0x50]
-        vbroadcasti128 ymm14, [r14 + NAMEMAP + 0x60]
-        vbroadcasti128 ymm15, [r14 + NAMEMAP + 0x70]
+# ---- names to room indices, 64 cells at a time: vpermi2b over NAMEMAP's first 128
+# bytes (two zmm) does the lookup; a name that maps to 0xFF or has its top bit set
+# (vpmovb2m) is unknown
+        vmovdqu64 zmm10, [r14 + NAMEMAP]
+        vmovdqu64 zmm11, [r14 + NAMEMAP + 64]
+        vpternlogd zmm12, zmm12, zmm12, 0xFF
         mov     rcx, [r14 + H_NC]
         lea     rdi, [r14 + REC]
         xor     ebp, ebp                        # room type
 .Ltr_type:
         xor     esi, esi
 .Ltr_chunk:
-        vmovdqu ymm0, [rdi + rsi]
-        vpand   ymm1, ymm0, ymm8                # low nibbles
-        vpand   ymm2, ymm0, ymm9                # high nibbles
-        vpcmpeqb ymm3, ymm3, ymm3               # 0xFF: unknown so far
-        vpcmpeqb ymm4, ymm2, [rip + hi20]
-        vpshufb ymm5, ymm10, ymm1
-        vpblendvb ymm3, ymm3, ymm5, ymm4
-        vpcmpeqb ymm4, ymm2, [rip + hi30]
-        vpshufb ymm5, ymm11, ymm1
-        vpblendvb ymm3, ymm3, ymm5, ymm4
-        vpcmpeqb ymm4, ymm2, [rip + hi40]
-        vpshufb ymm5, ymm12, ymm1
-        vpblendvb ymm3, ymm3, ymm5, ymm4
-        vpcmpeqb ymm4, ymm2, [rip + hi50]
-        vpshufb ymm5, ymm13, ymm1
-        vpblendvb ymm3, ymm3, ymm5, ymm4
-        vpcmpeqb ymm4, ymm2, [rip + hi60]
-        vpshufb ymm5, ymm14, ymm1
-        vpblendvb ymm3, ymm3, ymm5, ymm4
-        vpcmpeqb ymm4, ymm2, [rip + hi70]
-        vpshufb ymm5, ymm15, ymm1
-        vpblendvb ymm3, ymm3, ymm5, ymm4
-        vpcmpeqb ymm4, ymm4, ymm4
-        vpcmpeqb ymm4, ymm3, ymm4               # still unknown
-        vpmovmskb eax, ymm4
+        vmovdqu64 zmm0, [rdi + rsi]
+        vpmovb2m k2, zmm0                       # not ASCII
+        vpermi2b zmm0, zmm10, zmm11
+        vpcmpeqb k1, zmm0, zmm12                # unknown name
+        korq    k1, k1, k2
+        kmovq   rax, k1
         mov     edx, ecx
         sub     edx, esi                        # cells left in this diagram
-        cmp     edx, 32
+        cmp     edx, 64
         jae     1f
-        bzhi    eax, eax, edx
-1:      test    eax, eax
+        bzhi    rax, rax, rdx
+1:      test    rax, rax
         jnz     .Lerr4
-        vmovdqu [rdi + rsi], ymm3
-        add     esi, 32
+        vmovdqu64 [rdi + rsi], zmm0
+        add     esi, 64
         cmp     esi, ecx
         jb      .Ltr_chunk
         add     rdi, 1 << REC_SH
@@ -466,51 +488,88 @@ day12_solve:
 # wall segment above cell (r, c): id r*n + c.  Horizontal junction (r, c), c in 0..n,
 # is the segment left of cell (r, c): id n(n+1) + r(n+1) + c.  For cell k = r*n + c:
 # top k, bottom k + n, left n(n+1) + k + r, right one more.
-        lea     rdi, [r14 + CELLJ]
-        mov     r8, [r14 + H_HB]
-        xor     ecx, ecx                        # cell
-        xor     edx, edx                        # row
-        xor     esi, esi                        # column
-        mov     rbx, [r14 + H_NC]
-.Lcj:   mov     [rdi], cx
-        lea     eax, [rcx + r13]
-        mov     [rdi + 2], ax
-        lea     eax, [r8 + rcx]
-        add     eax, edx
-        mov     [rdi + 4], ax
-        inc     eax
-        mov     [rdi + 6], ax
-        add     rdi, 8
-        inc     ecx
-        inc     esi
-        cmp     esi, r13d
-        jb      1f
-        xor     esi, esi
-        inc     edx
-1:      cmp     rcx, rbx
-        jb      .Lcj
-# JINC: the one or two (cell, door) incidences of every junction
-        lea     rdi, [r14 + JINC]
-        vpcmpeqd ymm0, ymm0, ymm0
-        mov     ecx, 0x2000 / 32
-2:      vmovdqa [rdi], ymm0
-        add     rdi, 32
-        dec     ecx
-        jnz     2b
-        lea     rsi, [r14 + CELLJ]
-        xor     ecx, ecx                        # cell*4 + door, also the CELLJ word index
-        mov     rbx, [r14 + H_NC]
-        shl     rbx, 2
-3:      movzx   eax, word ptr [rsi + rcx*2]
-        lea     rdx, [r14 + JINC + rax*4]
-        cmp     word ptr [rdx], NONE
+# CJN, per (cell k, door d) a dword: that junction, and in the high word the (cell,
+# door) across it: 4(k-n)+B, 4(k+n)+T, 4(k-1)+R, 4(k+1)+L, or NONE on the outer wall.
+# Four cells (16 dword lanes) per zmm, a row at a time; a row's last group spills into
+# the next row's cells, which that row then rewrites.
+        vpbroadcastd zmm1, r13d                 # n
+        mov     rbx, [r14 + H_HB]
+        vpbroadcastd zmm3, ebx                  # n(n+1)
+        mov     eax, 0x1111
+        kmovw   k4, eax                         # door T lanes
+        kshiftlw k1, k4, 1                      # door B lanes
+        kshiftlw k5, k4, 3                      # door R lanes
+        mov     eax, 0xCCCC
+        kmovw   k6, eax                         # doors L and R
+        vpxord  zmm10, zmm10, zmm10             # junction - k, row 0
+        vmovdqa32 zmm10{k1}, zmm1               # B: + n
+        vmovdqa32 zmm10{k6}, zmm3               # L: + n(n+1) (+ r)
+        vpaddd  zmm10{k5}, zmm10, [rip + one32]{1to16}  # R: one more
+        vmovdqa64 zmm8, [rip + cj_cell]         # lane l: cell l/4 of the group
+        vmovdqa64 zmm9, [rip + cj_far]          # far side - 4k, but for the rows
+        vpslld  zmm1, zmm1, 2                   # 4n
+        vpsubd  zmm9{k4}, zmm9, zmm1            # T: 4(k-n) + 1
+        vpaddd  zmm9{k1}, zmm9, zmm1            # B: 4(k+n)
+        mov     eax, NONE << 16
+        vpbroadcastd zmm7, eax
+        mov     eax, 0x0004
+        kmovw   k3, eax                         # door L of the row's first cell
+        lea     eax, [r13 - 1]                  # the row's last cell n-1: its lane, its group
+        mov     edx, eax
+        and     edx, 3
+        lea     edx, [rdx*4 + 3]
+        mov     r8d, 1
+        shlx    r8d, r8d, edx
+        kmovw   k2, r8d                         # door R of cell n-1 within its group
+        shr     eax, 2
+        mov     r8d, eax                        # the group holding cell n-1
+        lea     rdi, [r14 + CJN]
+        xor     ecx, ecx                        # row
+        xor     esi, esi                        # k of the row's first cell
+.Lcj_row:
+        vpbroadcastd zmm4, ecx
+        vmovdqa64 zmm2, zmm10
+        vpaddd  zmm2{k6}, zmm2, zmm4            # L, R: + r
+        kxorw   k1, k1, k1                      # outer wall lanes in every group of the row
+        test    ecx, ecx
+        jnz     1f
+        korw    k1, k1, k4                      # row 0: nothing above
+1:      lea     eax, [r13 - 1]
+        cmp     ecx, eax
+        jne     2f
+        kshiftlw k7, k4, 1
+        korw    k1, k1, k7                      # row n-1: nothing below
+2:      xor     edx, edx                        # group
+        mov     eax, esi
+        mov     r9d, esi
+        shl     r9d, 4
+        add     r9, rdi                         # CJN of the row's first cell
+.Lcj_group:
+        vpbroadcastd zmm4, eax
+        vpaddd  zmm4, zmm4, zmm8                # k
+        vpaddd  zmm5, zmm4, zmm2                # the junction
+        vpslld  zmm6, zmm4, 2
+        vpaddd  zmm6, zmm6, zmm9                # the far side
+        vpslld  zmm6, zmm6, 16
+        vpord   zmm6, zmm6, zmm5
+        kmovw   k7, k1
+        test    edx, edx
+        jnz     3f
+        korw    k7, k7, k3                      # the row's first cell: nothing left
+3:      cmp     edx, r8d
         jne     4f
-        mov     [rdx], cx
-        jmp     5f
-4:      mov     [rdx + 2], cx
-5:      inc     ecx
-        cmp     rcx, rbx
-        jb      3b
+        korw    k7, k7, k2                      # the row's last cell: nothing right
+4:      vpord   zmm6{k7}, zmm5, zmm7            # NONE across the outer wall
+        vmovdqu64 [r9], zmm6
+        add     r9, 64
+        add     eax, 4
+        inc     edx
+        cmp     edx, r8d
+        jbe     .Lcj_group
+        add     esi, r13d
+        inc     ecx
+        cmp     ecx, r13d
+        jb      .Lcj_row
 # the four middle doors of the block, as junctions
         mov     rax, [r14 + H_HALF]             # h
         mov     [r14 + H_TERM + 2*TOP], ax      # top:    vertical junction (0, h)
@@ -523,6 +582,20 @@ day12_solve:
         mov     [r14 + H_TERM + 2*LEF], cx      # left:   horizontal junction (h, 0)
         add     rcx, r13
         mov     [r14 + H_TERM + 2*RIG], cx      # right:  horizontal junction (h, n)
+        lea     ecx, [rax*4]                    # and as (cell, door): top 4h + T
+        mov     [r14 + H_TINC + 2*TOP], cx
+        lea     edx, [r13 - 1]
+        imul    edx, r13d
+        add     edx, eax
+        lea     ecx, [rdx*4 + BOT]              # bottom 4((n-1)n + h) + B
+        mov     [r14 + H_TINC + 2*BOT], cx
+        mov     edx, r13d
+        imul    edx, eax
+        lea     ecx, [rdx*4 + LEF]              # left 4hn + L
+        mov     [r14 + H_TINC + 2*LEF], cx
+        lea     edx, [rdx + r13 - 1]
+        lea     ecx, [rdx*4 + RIG]              # right 4(hn + n - 1) + R
+        mov     [r14 + H_TINC + 2*RIG], cx
 # DOORPOS: where each door cell sits in a 24-row bitmap (dword offset, bit)
         mov     ecx, 1
         shlx    ecx, ecx, eax                   # 1 << h
@@ -540,43 +613,60 @@ day12_solve:
         mov     ecx, 1
         shlx    ecx, ecx, esi
         mov     [r14 + DOORPOS + 8*RIG + 4], ecx
-# DOORBIT[a]: that one bit; TMASK[a]: the other three doors
+# DOORBIT[a]: that one bit; TMASK[a]: the doors after a (a level-0 search from door a
+# looks only for those; the table is symmetric).  DOORPOSI / DOORBITI: the same in
+# the level-0 layout.
         xor     ecx, ecx
+        lea     r8, [rip + rowpos]
 6:      mov     edx, [r14 + DOORPOS + rcx*8]
         mov     eax, [r14 + DOORPOS + rcx*8 + 4]
         imul    esi, ecx, 96
         add     esi, edx
         or      [r14 + DOORBIT + rsi], eax
+        shr     edx, 2
+        movzx   edx, byte ptr [r8 + rdx]
+        mov     [r14 + DOORPOSI + rcx*8], edx
+        mov     [r14 + DOORPOSI + rcx*8 + 4], eax
+        imul    esi, ecx, 96
+        add     esi, edx
+        or      [r14 + DOORBITI + rsi], eax
         inc     ecx
         cmp     ecx, 4
         jb      6b
-        lea     rsi, [r14 + DOORBIT]
-        vmovdqa ymm0, [rsi]
-        vpor    ymm0, ymm0, [rsi + 96]
-        vpor    ymm0, ymm0, [rsi + 192]
-        vpor    ymm0, ymm0, [rsi + 288]
-        vmovdqa ymm1, [rsi + 32]
-        vpor    ymm1, ymm1, [rsi + 128]
-        vpor    ymm1, ymm1, [rsi + 224]
-        vpor    ymm1, ymm1, [rsi + 320]
-        vmovdqa ymm2, [rsi + 64]
-        vpor    ymm2, ymm2, [rsi + 160]
-        vpor    ymm2, ymm2, [rsi + 256]
-        vpor    ymm2, ymm2, [rsi + 352]
-        xor     ecx, ecx
-7:      imul    edx, ecx, 96
-        vmovdqa ymm3, [rsi + rdx]
-        vpandn  ymm3, ymm3, ymm0
-        vmovdqa [r14 + TMASK + rdx], ymm3
-        vmovdqa ymm3, [rsi + rdx + 32]
-        vpandn  ymm3, ymm3, ymm1
-        vmovdqa [r14 + TMASK + rdx + 32], ymm3
-        vmovdqa ymm3, [rsi + rdx + 64]
-        vpandn  ymm3, ymm3, ymm2
-        vmovdqa [r14 + TMASK + rdx + 64], ymm3
-        inc     ecx
-        cmp     ecx, 4
-        jb      7b
+        vpxor   ymm0, ymm0, ymm0                # TMASK[3] is empty (zero filled)
+        vpxor   ymm1, ymm1, ymm1
+        vpxor   ymm2, ymm2, ymm2
+        mov     edx, 3 * 96
+7:      vpor    ymm0, ymm0, [r14 + DOORBITI + rdx]
+        vpor    ymm1, ymm1, [r14 + DOORBITI + rdx + 32]
+        vpor    ymm2, ymm2, [r14 + DOORBITI + rdx + 64]
+        sub     edx, 96
+        vmovdqa [r14 + TMASK + rdx], ymm0
+        vmovdqa [r14 + TMASK + rdx + 32], ymm1
+        vmovdqa [r14 + TMASK + rdx + 64], ymm2
+        jnz     7b
+# FTAB: an exit mask -> the (cell, door) across its lowest door, relative to cell*4
+        lea     edx, [r13*4]                    # 4n
+        mov     ecx, 1
+        sub     ecx, edx                        # T: 4(k-n) + B
+        mov     byte ptr [r14 + FTAB], 0
+        mov     eax, 1
+9:      test    eax, 1
+        jz      1f
+        mov     [r14 + FTAB + rax], cl          # lowest door T
+        jmp     4f
+1:      test    eax, 2
+        jz      2f
+        mov     [r14 + FTAB + rax], dl          # B: 4(k+n) + T
+        jmp     4f
+2:      test    eax, 4
+        jz      3f
+        mov     byte ptr [r14 + FTAB + rax], -1 # L: 4(k-1) + R
+        jmp     4f
+3:      mov     byte ptr [r14 + FTAB + rax], 6  # R: 4(k+1) + L
+4:      inc     eax
+        cmp     eax, 16
+        jb      9b
 # the outer wall as bitmaps: row 0, row n-1, column 0, column n-1
         mov     dword ptr [r14 + CP_ROW0], -1
         lea     eax, [r13 - 1]
@@ -593,6 +683,22 @@ day12_solve:
         vmovdqa [r14 + CP_COLLAST], ymm0
         vmovdqa [r14 + CP_COLLAST + 32], ymm0
         vmovdqa [r14 + CP_COLLAST + 64], ymm0
+        xor     ecx, ecx                        # the sides without their middle door
+8:      vmovdqa ymm0, [r14 + DOORBIT + 0*96 + rcx]
+        vpandn  ymm0, ymm0, [r14 + CP_ROW0 + rcx]
+        vmovdqa [r14 + CP_WT + rcx], ymm0
+        vmovdqa ymm0, [r14 + DOORBIT + 1*96 + rcx]
+        vpandn  ymm0, ymm0, [r14 + CP_ROWLAST + rcx]
+        vmovdqa [r14 + CP_WB + rcx], ymm0
+        vmovdqa ymm0, [r14 + DOORBIT + 2*96 + rcx]
+        vpandn  ymm0, ymm0, [r14 + CP_COL0 + rcx]
+        vmovdqa [r14 + CP_WL + rcx], ymm0
+        vmovdqa ymm0, [r14 + DOORBIT + 3*96 + rcx]
+        vpandn  ymm0, ymm0, [r14 + CP_COLLAST + rcx]
+        vmovdqa [r14 + CP_WR + rcx], ymm0
+        add     ecx, 32
+        cmp     ecx, 96
+        jb      8b
 
         .ifdef  DBG_PHASE
         .if     DBG_PHASE == 1
@@ -600,117 +706,118 @@ day12_solve:
         .endif
         .endif
 # ---- level 0: inside each room, the walking distance from each door to the others.
-# Bit-parallel breadth-first search: rows are dwords, 8 per ymm, 3 ymm for 24 rows.
-#   ymm0-2 frontier, ymm3-5 visited, ymm6/7 lane rotations, ymm12-14 the new frontier
-        vmovdqa ymm6, [rip + idx_up]
-        vmovdqa ymm7, [rip + idx_down]
+# Bit-parallel breadth-first search: rows are dwords, 8 per ymm, 3 ymm for 24 rows,
+# interleaved: register j lane i holds row 3i + j.  Then the row above a row of R1 is
+# the same lane of R0, of R2 the same lane of R1, and only R0's (R2 one lane down) and
+# the row below R2's (R0 one lane up) need a valignd.  A step: the frontier F doubled
+# (vpaddd, a left shift that any ALU pipe runs) and shifted right, ORed with the rows
+# above and below and ANDed with U, the floor not yet visited (two vpternlogd), then
+# U &= ~new.  The table is symmetric, so the search from door a only looks for doors
+# b > a, and door 3 needs no search at all.  A search that reached door a already
+# knows a's component: the search from a then stops at the last later door in it,
+# never runs out the floor, and does not run at all if there is none.  Two steps per
+# loop trip, swapping the roles of ymm0-2 / ymm8-10.
+#   ymm0-2 / ymm8-10 frontier, ymm3-5 U, ymm11/14/15 scratch, ymm16 zero,
+#   r13 the source door, r12 doors still to find, ebp steps
+        .macro  BFS_STEP f0, f1, f2, n0, n1, n2, chk
+        valignd ymm14, ymm\f2, ymm16, 7          # above R0: R2 one lane down
+        valignd ymm11, ymm16, ymm\f0, 1          # below R2: R0 one lane up
+        vpaddd  ymm\n0, ymm\f0, ymm\f0           # the cell to the right
+        vpsrld  ymm15, ymm\f0, 1                 # and to the left
+        vpternlogd ymm\n0, ymm15, ymm14, 0xFE    # OR of three
+        vpternlogd ymm\n0, ymm\f1, ymm3, 0xA8    # (A | below) & U: the new frontier
+        vpaddd  ymm\n1, ymm\f1, ymm\f1
+        vpsrld  ymm15, ymm\f1, 1
+        vpternlogd ymm\n1, ymm15, ymm\f0, 0xFE
+        vpternlogd ymm\n1, ymm\f2, ymm4, 0xA8
+        vpaddd  ymm\n2, ymm\f2, ymm\f2
+        vpsrld  ymm15, ymm\f2, 1
+        vpternlogd ymm\n2, ymm15, ymm\f1, 0xFE
+        vpternlogd ymm\n2, ymm11, ymm5, 0xA8
+        vpandn  ymm3, ymm\n0, ymm3               # visited
+        vpandn  ymm4, ymm\n1, ymm4
+        vpandn  ymm5, ymm\n2, ymm5
+        .if \chk                                # anything new?  (every other step: a step
+        vpternlogd ymm14, ymm\n0, ymm\n1, 0xFE   # past an empty frontier finds nothing)
+        vpor    ymm14, ymm14, ymm\n2
+        vptest  ymm14, ymm14
+        jz      .Lbfs_done                      # no: the rest is unreachable
+        .endif
+        inc     ebp
+        vpand   ymm15, ymm\n0, [rdi]             # a door b > a among the new cells?
+        vpternlogd ymm15, ymm\n1, [rdi + 32], 0xF8       # A | B & C
+        vpternlogd ymm15, ymm\n2, [rdi + 64], 0xF8
+        vptest  ymm15, ymm15
+        jz      1f
+        vmovdqa [r14 + STASH], ymm\n0            # rarely: which one
+        vmovdqa [r14 + STASH + 32], ymm\n1
+        vmovdqa [r14 + STASH + 64], ymm\n2
+        call    bfs_found
+        test    r12d, r12d
+        jz      .Lbfs_done
+1:
+        .endm
+
+        vpxord  ymm16, ymm16, ymm16
         mov     qword ptr [rsp + S_T], 0
 .Lbfs_type:
         mov     rax, [rsp + S_T]
         shl     rax, 7
         lea     rsi, [r14 + OPEN + rax]         # floor bitmap of this room
         lea     rbx, [r14 + DA + rax]           # its 4 x 4 distances
-        mov     qword ptr [rsp + S_A], 0
+        vmovdqa ymm0, [rip + inf4]              # unreachable, but each door from itself
+        vmovdqa [rbx], ymm0
+        vmovdqa [rbx + 32], ymm0
+        vmovdqa [rbx + 64], ymm0
+        vmovdqa [rbx + 96], ymm0
+        xor     eax, eax
+        mov     [rbx], rax
+        mov     [rbx + 40], rax
+        mov     [rbx + 80], rax
+        mov     [rbx + 120], rax
+        xor     r13d, r13d                      # the source door a
+        xor     r10d, r10d                      # nibble x: the doors search x reached
 .Lbfs_src:
-        mov     rcx, [rsp + S_A]                # the source door a
-        mov     rax, rcx
-        shl     rax, 5
-        vmovdqa ymm0, [rip + inf4]
-        vmovdqa [rbx + rax], ymm0               # row a: unreachable
-        lea     rax, [rax + rcx*8]
-        mov     qword ptr [rbx + rax], 0        # but itself
-        mov     eax, [r14 + DOORPOS + rcx*8]
-        mov     edx, [r14 + DOORPOS + rcx*8 + 4]
+        mov     eax, [r14 + DOORPOSI + r13*8]
+        mov     edx, [r14 + DOORPOSI + r13*8 + 4]
         test    [rsi + rax], edx
         jz      .Lbfs_done                      # the door is a wall: no distances
-        imul    eax, ecx, 96
+        imul    eax, r13d, 96
         lea     rdi, [r14 + TMASK + rax]
-        lea     rdx, [r14 + DOORBIT + rax]
+        lea     rdx, [r14 + DOORBITI + rax]
         vmovdqa ymm0, [rdx]
         vmovdqa ymm1, [rdx + 32]
         vmovdqa ymm2, [rdx + 64]
-        vmovdqa ymm3, ymm0
-        vmovdqa ymm4, ymm1
-        vmovdqa ymm5, ymm2
+        vpandn  ymm3, ymm0, [rsi]               # U: floor, not the source
+        vpandn  ymm4, ymm1, [rsi + 32]
+        vpandn  ymm5, ymm2, [rsi + 64]
         xor     ebp, ebp                        # steps
-        xor     r12d, r12d                      # doors found
+        lea     ecx, [r13*4 + r13]
+        bts     r10d, ecx                       # this search reaches its own door
+        mov     r12d, 3
+        sub     r12d, r13d                      # doors to find, if a's component is new
+        xor     edx, edx                        # an earlier search x that reached door a
+1:      cmp     edx, r13d                       # knows a's component: look for only the
+        jae     .Lbfs_step                      # later doors it holds; none, no search
+        lea     ecx, [rdx*4]
+        shrx    r8d, r10d, ecx
+        and     r8d, 15
+        bt      r8d, r13d
+        jc      2f
+        inc     edx
+        jmp     1b
+2:      mov     eax, -2
+        shlx    eax, eax, r13d                  # doors after a
+        and     r8d, eax
+        jz      .Lbfs_done
+        popcnt  r12d, r8d
 .Lbfs_step:
-        vpslld  ymm12, ymm0, 1                  # the cell to the right
-        vpsrld  ymm15, ymm0, 1                  # and to the left
-        vpor    ymm12, ymm12, ymm15
-        vpslld  ymm13, ymm1, 1
-        vpsrld  ymm15, ymm1, 1
-        vpor    ymm13, ymm13, ymm15
-        vpslld  ymm14, ymm2, 1
-        vpsrld  ymm15, ymm2, 1
-        vpor    ymm14, ymm14, ymm15
-        vpermd  ymm8, ymm6, ymm0                # row r <- row r-1 (lane 0 <- lane 7, fixed below)
-        vpermd  ymm9, ymm6, ymm1
-        vpermd  ymm10, ymm6, ymm2
-        vpblendd ymm11, ymm10, ymm9, 0x01       # lane 0 comes from the register before
-        vpor    ymm14, ymm14, ymm11
-        vpblendd ymm11, ymm9, ymm8, 0x01
-        vpor    ymm13, ymm13, ymm11
-        vpand   ymm11, ymm8, [rip + not_lane0]  # nothing above row 0
-        vpor    ymm12, ymm12, ymm11
-        vpermd  ymm8, ymm7, ymm0                # row r <- row r+1 (lane 7 <- lane 0, fixed below)
-        vpermd  ymm9, ymm7, ymm1
-        vpermd  ymm10, ymm7, ymm2
-        vpblendd ymm11, ymm8, ymm9, 0x80        # lane 7 comes from the register after
-        vpor    ymm12, ymm12, ymm11
-        vpblendd ymm11, ymm9, ymm10, 0x80
-        vpor    ymm13, ymm13, ymm11
-        vpor    ymm14, ymm14, ymm10             # row 23 is beyond the room, a wall
-        vpand   ymm12, ymm12, [rsi]             # floor only
-        vpand   ymm13, ymm13, [rsi + 32]
-        vpand   ymm14, ymm14, [rsi + 64]
-        vpandn  ymm12, ymm3, ymm12              # not yet visited
-        vpandn  ymm13, ymm4, ymm13
-        vpandn  ymm14, ymm5, ymm14
-        vpor    ymm15, ymm12, ymm13
-        vpor    ymm15, ymm15, ymm14
-        vptest  ymm15, ymm15
-        jz      .Lbfs_done                      # nothing new: the rest is unreachable
-        inc     ebp
-        vpor    ymm3, ymm3, ymm12
-        vpor    ymm4, ymm4, ymm13
-        vpor    ymm5, ymm5, ymm14
-        vmovdqa ymm0, ymm12
-        vmovdqa ymm1, ymm13
-        vmovdqa ymm2, ymm14
-        vpand   ymm15, ymm12, [rdi]             # a door among the new cells?
-        vpand   ymm11, ymm13, [rdi + 32]
-        vpor    ymm15, ymm15, ymm11
-        vpand   ymm11, ymm14, [rdi + 64]
-        vpor    ymm15, ymm15, ymm11
-        vptest  ymm15, ymm15
-        jz      .Lbfs_step
-        vmovdqa [r14 + STASH], ymm12            # rarely: which one
-        vmovdqa [r14 + STASH + 32], ymm13
-        vmovdqa [r14 + STASH + 64], ymm14
-        mov     rcx, [rsp + S_A]
-        shl     rcx, 5
-        add     rcx, rbx                        # row a
-        xor     edx, edx                        # door b
-1:      cmp     rdx, [rsp + S_A]
-        je      2f
-        mov     rax, INF
-        cmp     qword ptr [rcx + rdx*8], rax
-        jne     2f                              # found earlier
-        mov     eax, [r14 + DOORPOS + rdx*8]
-        mov     r8d, [r14 + DOORPOS + rdx*8 + 4]
-        test    [r14 + STASH + rax], r8d
-        jz      2f
-        mov     [rcx + rdx*8], rbp
-        inc     r12d
-2:      inc     edx
-        cmp     edx, 4
-        jb      1b
-        cmp     r12d, 3
-        jb      .Lbfs_step
+        BFS_STEP 0, 1, 2, 8, 9, 10, 0
+        BFS_STEP 8, 9, 10, 0, 1, 2, 1
+        jmp     .Lbfs_step
 .Lbfs_done:
-        inc     qword ptr [rsp + S_A]
-        cmp     qword ptr [rsp + S_A], 4
+        inc     r13d
+        cmp     r13d, 3
         jb      .Lbfs_src
         inc     qword ptr [rsp + S_T]
         mov     rax, [rsp + S_T]
@@ -736,61 +843,66 @@ day12_solve:
         jmp     .Lfinish_dbg                    # timing build: up to the routes
         .endif
         .endif
-        mov     qword ptr [rsp + S_LEVEL], 0
-.Llevel:
-        mov     rsi, [rsp + S_DA]               # the sub-blocks' distances (route entries index all of it)
-        mov     rdi, [rsp + S_DB]               # this level's, one room type at a time
-        lea     r12, [rip + pair_a]
-        lea     r13, [rip + pair_b]
-        xor     r15d, r15d                      # room type
-        vmovdqa ymm0, [rip + inf4]
-.Llv_type:
-        vmovdqa [rdi], ymm0
-        vmovdqa [rdi + 32], ymm0
-        vmovdqa [rdi + 64], ymm0
-        vmovdqa [rdi + 96], ymm0
-        mov     qword ptr [rdi], 0
-        mov     qword ptr [rdi + 40], 0
-        mov     qword ptr [rdi + 80], 0
-        mov     qword ptr [rdi + 120], 0
-        imul    eax, r15d, 96
-        lea     r8, [r14 + ROUTES + rax]
-        xor     ecx, ecx                        # door pair
-.Llv_pair:
-        mov     edx, [r8 + R_CNT]
-        mov     rax, [r8 + R_CONST]             # crossings - 1, or INF for no route
-        mov     r9d, [r8 + R_OFF]
-        lea     r9, [r14 + RPOOL + r9*2]
-        xor     r10d, r10d
-        mov     ebx, edx
-        shr     ebx, 1
-        jz      2f
-1:      movzx   r11d, word ptr [r9]             # two sub-block crossings per iteration
-        add     rax, [rsi + r11*8]
-        movzx   r11d, word ptr [r9 + 2]
-        add     r10, [rsi + r11*8]
-        add     r9, 4
-        dec     ebx
-        jnz     1b
-2:      test    edx, 1
-        jz      3f
-        movzx   r11d, word ptr [r9]
-        add     rax, [rsi + r11*8]
-3:      add     rax, r10
-        movzx   edx, byte ptr [r12 + rcx]
-        movzx   ebx, byte ptr [r13 + rcx]
-        lea     r11d, [rbx + rdx*4]
-        mov     [rdi + r11*8], rax
-        lea     r11d, [rdx + rbx*4]
-        mov     [rdi + r11*8], rax
-        add     r8, 16
+        mov     rdi, [rsp + S_DB]               # DB's diagonal; DA's is level 0's (also 0)
+        xor     eax, eax
+        xor     ecx, ecx
+5:      mov     [rdi], rax
+        mov     [rdi + 40], rax
+        mov     [rdi + 80], rax
+        mov     [rdi + 120], rax
+        sub     rdi, -128
         inc     ecx
-        cmp     ecx, 6
-        jb      .Llv_pair
-        add     rdi, 128
-        inc     r15d
-        cmp     r15, [r14 + H_NT]
-        jb      .Llv_type
+        cmp     rcx, [r14 + H_NT]
+        jb      5b
+        mov     qword ptr [rsp + S_LEVEL], 0
+# A level runs the program: per record, the constant plus the crossings' entries of
+# the level below, four per trip in two chains, stored at [a][b] and [b][a].
+.Llevel:
+        mov     rsi, [rsp + S_DA]               # the sub-blocks' distances
+        mov     rdi, [rsp + S_DB]               # this level's
+        cmp     qword ptr [r14 + H_FILLLV], 0
+        je      7f
+        dec     qword ptr [r14 + H_FILLLV]
+        mov     rcx, [r14 + H_FILLN]
+        mov     rax, INF
+        lea     r9, [r14 + PROG]
+        test    ecx, ecx
+        jz      7f
+6:      movzx   edx, word ptr [r9]
+        mov     [rdi + rdx], rax
+        add     r9, 2
+        dec     ecx
+        jnz     6b
+7:      lea     r9, [r14 + PROG + PROG_REC]
+        mov     r10, [r14 + H_PEND]
+        cmp     r9, r10
+        jae     .Llv_end                        # no routes at all
+.Llv_rec:
+        movzx   edx, word ptr [r9]              # groups of four crossings
+        movzx   r12d, word ptr [r9 + 2]         # [a][b]
+        movzx   r13d, word ptr [r9 + 4]         # [b][a]
+        mov     rax, [r9 + 8]                   # crossings - 1, or INF for no route
+        xor     r8d, r8d
+        add     r9, 16
+        test    edx, edx
+        jz      2f
+1:      movzx   ecx, word ptr [r9]
+        add     rax, [rsi + rcx]
+        movzx   ebx, word ptr [r9 + 2]
+        add     r8, [rsi + rbx]
+        movzx   ecx, word ptr [r9 + 4]
+        add     rax, [rsi + rcx]
+        movzx   ebx, word ptr [r9 + 6]
+        add     r8, [rsi + rbx]
+        add     r9, 8
+        dec     edx
+        jnz     1b
+2:      add     rax, r8
+        mov     [rdi + r12], rax
+        mov     [rdi + r13], rax
+        cmp     r9, r10
+        jb      .Llv_rec
+.Llv_end:
         inc     qword ptr [rsp + S_LEVEL]
         cmp     qword ptr [rsp + S_LEVEL], LEVELS
         jae     .Lfinish
@@ -845,52 +957,45 @@ day12_solve:
         .size   day12_solve, .-day12_solve
 
 
+# bfs_found: the level-0 search from door r13 (distances at rbx) has the doors in STASH
+# among its frontier after ebp steps: record those after r13, both ways round, note
+# them in r10d's nibble r13, and count them off r12d.  Clobbers rax, rdx, r8.
+bfs_found:
+        lea     edx, [r13 + 1]                  # door b
+1:      mov     eax, [r14 + DOORPOSI + rdx*8]
+        mov     r8d, [r14 + DOORPOSI + rdx*8 + 4]
+        test    [r14 + STASH + rax], r8d
+        jz      2f
+        lea     eax, [rdx + r13*4]
+        mov     [rbx + rax*8], rbp
+        lea     eax, [r13 + rdx*4]
+        mov     [rbx + rax*8], rbp
+        lea     eax, [rdx + r13*4]
+        bts     r10d, eax                       # door b is in a's component
+        dec     r12d
+2:      inc     edx
+        cmp     edx, 4
+        jb      1b
+        ret
+
+
 # patterns: from the distances at rsi, PAT[t] (bit a*4+b set when door a reaches door
-# b) and GM[t][a] (the doors a is connected to, or 0 if only itself).
-# Also PAIRB[t].  eax = 1 if any PAT changed.  Clobbers rax, rcx, rdx, rdi, r8, r9, ymm0-3, ymm7.
+# b): two vpcmpneqq against infinity on the 16 qwords, kunpckbw.  eax = 1 if any PAT
+# changed.  Clobbers rax, rcx, rdx, r8, zmm7, k1, k2.
 patterns:
-        vmovdqa ymm7, [rip + inf4]
+        vpbroadcastq zmm7, [rip + inf4]
         xor     r8d, r8d
         xor     ecx, ecx
-1:      mov     rdx, rcx
-        shl     rdx, 7
-        add     rdx, rsi
-        vpcmpeqq ymm0, ymm7, [rdx]
-        vpcmpeqq ymm1, ymm7, [rdx + 32]
-        vpcmpeqq ymm2, ymm7, [rdx + 64]
-        vpcmpeqq ymm3, ymm7, [rdx + 96]
-        vmovmskpd eax, ymm0
-        vmovmskpd edx, ymm1
-        shl     edx, 4
-        or      eax, edx
-        vmovmskpd edx, ymm2
-        shl     edx, 8
-        or      eax, edx
-        vmovmskpd edx, ymm3
-        shl     edx, 12
-        or      eax, edx
-        not     eax
-        and     eax, 0xFFFF                     # the finite entries
-        mov     edx, 0x08CE                     # bits 1, 2, 3, 6, 7, 11: T-B T-L T-R B-L B-R L-R
-        pext    edx, eax, edx
-        mov     [r14 + PAIRB + rcx], dl
+        mov     rdx, rsi
+1:      vpcmpneqq k1, zmm7, [rdx]
+        vpcmpneqq k2, zmm7, [rdx + 64]
+        kunpckbw k1, k2, k1
+        kmovw   eax, k1
         cmp     [r14 + PAT + rcx*2], ax
         je      2f
         mov     r8d, 1
         mov     [r14 + PAT + rcx*2], ax
-2:      xor     edx, edx
-3:      mov     edi, eax
-        and     edi, 15                         # row a
-        popcnt  r9d, edi
-        cmp     r9d, 2
-        jae     4f
-        xor     edi, edi                        # a door connected to nothing
-4:      lea     r9, [rdx + rcx*4]
-        mov     [r14 + GM + r9], dil
-        shr     eax, 4
-        inc     edx
-        cmp     edx, 4
-        jb      3b
+2:      sub     rdx, -128
         inc     ecx
         cmp     rcx, [r14 + H_NT]
         jb      1b
@@ -898,99 +1003,93 @@ patterns:
         ret
 
 
-# One round of peeling on bitmap slice j (rows 8j..8j+7).  X_a: door a alive and on
-# an alive junction (the row above / below / the column left / right has the facing
-# door alive, or there is no neighbour).  Q_ab: both of a pair alive and connected.
-# keep_a: some pair inside a's group is alive.  Rows already updated in this round
-# are used as they are; peeling is monotone, so the fixpoint is the same.
-        .macro  PEEL_SLICE j
-        vpermd  ymm0, ymm6, [r14 + PL_AB + \j*32]       # bottom doors of the row above
+# One round of peeling on bitmap slice j (rows 8j..8j+7), the alive bitmaps held in
+# ymm16-27 (AT, AB, AL, AR; three slices each).  X_a: door a alive and on an alive
+# junction (the row above / below / the column left / right has the facing door
+# alive, or there is no neighbour): a valignd or a shift, then one vpternlogd.
+# Q_ab: both of a pair X-alive and connected, one vpternlogd.  keep_a: some pair
+# inside a's group is X-alive, three vpternlogd plus the one that updates the door's
+# bitmap; on a testing round (chk) a fifth folds old ^ new into ymm14.  Rows already
+# updated in this round are used as they are; peeling is monotone, so the fixpoint
+# is the same.
+# The loop is bound by Zen 4's front end (6 ops a cycle) and its two 256-bit loads a
+# cycle, so the pair bitmaps are loaded once per slice (TB ymm6, TL ymm7, TR ymm12,
+# BL ymm13, BR ymm15; LR is a memory operand), the last Q to use each X overwrites
+# it, and the last keep to use each P overwrites that: 39 ops a slice, 7 loads.
+#   at/ab/al/ar: this slice's registers; abp: the slice above's AB (ymm28 = zero for
+#   slice 0); atn: the slice below's AT (zero for slice 2)
+        .macro  PEEL_SLICE j, at, ab, al, ar, abp, atn, chk
+        vmovdqa ymm6, [r14 + PL_TB + \j*32]
+        vmovdqa ymm7, [r14 + PL_TL + \j*32]
+        vmovdqa ymm12, [r14 + PL_TR + \j*32]
+        vmovdqa ymm13, [r14 + PL_BL + \j*32]
+        vmovdqa ymm15, [r14 + PL_BR + \j*32]
+        valignd ymm8, ymm\ab, ymm\abp, 7                 # bottom doors of the row above
         .if \j == 0
-        vpor    ymm0, ymm0, [r14 + CP_ROW0]             # nothing above row 0: alive
+        vpternlogd ymm8, ymm\at, [r14 + CP_ROW0], 0xC8   # X_T = AT & (that | row 0)
         .else
-        vpermd  ymm1, ymm6, [r14 + PL_AB + (\j-1)*32]
-        vpblendd ymm0, ymm0, ymm1, 0x01
+        vpandd  ymm8, ymm8, ymm\at
         .endif
-        vpand   ymm8, ymm0, [r14 + PL_AT + \j*32]       # X_T
-        vpermd  ymm0, ymm7, [r14 + PL_AT + \j*32]       # top doors of the row below
-        .if \j < 2
-        vpermd  ymm1, ymm7, [r14 + PL_AT + (\j+1)*32]
-        vpblendd ymm0, ymm0, ymm1, 0x80
+        valignd ymm9, ymm\atn, ymm\at, 1                 # top doors of the row below
+        vpternlogd ymm9, ymm\ab, [r14 + CP_ROWLAST + \j*32], 0xC8   # X_B
+        vpslld  ymm10, ymm\ar, 1                         # right doors of the column left
+        vpternlogd ymm10, ymm\al, ymm29, 0xC8            # X_L
+        vpsrld  ymm11, ymm\al, 1                         # left doors of the column right
+        vpternlogd ymm11, ymm\ar, ymm30, 0xC8            # X_R
+        vmovdqa ymm0, ymm6
+        vpternlogd ymm0, ymm8, ymm9, 0x80                # Q_TB = P_TB & X_T & X_B
+        vmovdqa ymm1, ymm7
+        vpternlogd ymm1, ymm8, ymm10, 0x80               # Q_TL
+        vmovdqa ymm3, ymm13
+        vpternlogd ymm3, ymm9, ymm10, 0x80               # Q_BL
+        vpternlogd ymm8, ymm11, ymm12, 0x80              # Q_TR (X_T no longer needed)
+        vpternlogd ymm9, ymm11, ymm15, 0x80              # Q_BR
+        vpternlogd ymm10, ymm11, [r14 + PL_LR + \j*32], 0x80        # Q_LR
+        # keep_T = P_TB & (Q_BL | Q_BR) | Q_TB | Q_TL | P_TL & Q_LR | Q_TR
+        vmovdqa ymm2, ymm6
+        vpternlogd ymm2, ymm3, ymm9, 0xE0                # A & (B | C)
+        vpternlogd ymm2, ymm0, ymm1, 0xFE                # A | B | C
+        vpternlogd ymm2, ymm10, ymm7, 0xF8               # A | B & C
+        .if \chk
+        vmovdqa64 ymm11, ymm\at
         .endif
-        vpor    ymm0, ymm0, [r14 + CP_ROWLAST + \j*32]
-        vpand   ymm9, ymm0, [r14 + PL_AB + \j*32]       # X_B
-        vmovdqa ymm0, [r14 + PL_AR + \j*32]             # right doors of the column left
-        vpslld  ymm0, ymm0, 1
-        vpor    ymm0, ymm0, [r14 + CP_COL0 + \j*32]
-        vpand   ymm10, ymm0, [r14 + PL_AL + \j*32]      # X_L
-        vmovdqa ymm0, [r14 + PL_AL + \j*32]             # left doors of the column right
-        vpsrld  ymm0, ymm0, 1
-        vpor    ymm0, ymm0, [r14 + CP_COLLAST + \j*32]
-        vpand   ymm11, ymm0, [r14 + PL_AR + \j*32]      # X_R
-        vpand   ymm0, ymm8, ymm9
-        vpand   ymm0, ymm0, [r14 + PL_TB + \j*32]       # Q_TB
-        vpand   ymm1, ymm8, ymm10
-        vpand   ymm1, ymm1, [r14 + PL_TL + \j*32]       # Q_TL
-        vpand   ymm2, ymm8, ymm11
-        vpand   ymm2, ymm2, [r14 + PL_TR + \j*32]       # Q_TR
-        vpand   ymm3, ymm9, ymm10
-        vpand   ymm3, ymm3, [r14 + PL_BL + \j*32]       # Q_BL
-        vpand   ymm4, ymm9, ymm11
-        vpand   ymm4, ymm4, [r14 + PL_BR + \j*32]       # Q_BR
-        vpand   ymm5, ymm10, ymm11
-        vpand   ymm5, ymm5, [r14 + PL_LR + \j*32]       # Q_LR
-        # keep_T = Q_TB | Q_TL | Q_TR | P_TB & (Q_BL | Q_BR) | P_TL & Q_LR
-        vpor    ymm12, ymm0, ymm1
-        vpor    ymm12, ymm12, ymm2
-        vpor    ymm13, ymm3, ymm4
-        vpand   ymm13, ymm13, [r14 + PL_TB + \j*32]
-        vpor    ymm12, ymm12, ymm13
-        vpand   ymm13, ymm5, [r14 + PL_TL + \j*32]
-        vpor    ymm12, ymm12, ymm13
-        vmovdqa ymm13, [r14 + PL_AT + \j*32]
-        vpandn  ymm15, ymm12, ymm13                     # removed this round
-        vpor    ymm14, ymm14, ymm15
-        vpand   ymm13, ymm13, ymm12
-        vmovdqa [r14 + PL_AT + \j*32], ymm13
-        # keep_B = Q_TB | Q_BL | Q_BR | P_TB & (Q_TL | Q_TR) | P_BL & Q_LR
-        vpor    ymm12, ymm0, ymm3
-        vpor    ymm12, ymm12, ymm4
-        vpor    ymm13, ymm1, ymm2
-        vpand   ymm13, ymm13, [r14 + PL_TB + \j*32]
-        vpor    ymm12, ymm12, ymm13
-        vpand   ymm13, ymm5, [r14 + PL_BL + \j*32]
-        vpor    ymm12, ymm12, ymm13
-        vmovdqa ymm13, [r14 + PL_AB + \j*32]
-        vpandn  ymm15, ymm12, ymm13
-        vpor    ymm14, ymm14, ymm15
-        vpand   ymm13, ymm13, ymm12
-        vmovdqa [r14 + PL_AB + \j*32], ymm13
-        # keep_L = Q_TL | Q_BL | Q_LR | P_TL & (Q_TB | Q_TR) | P_BL & Q_BR
-        vpor    ymm12, ymm1, ymm3
-        vpor    ymm12, ymm12, ymm5
-        vpor    ymm13, ymm0, ymm2
-        vpand   ymm13, ymm13, [r14 + PL_TL + \j*32]
-        vpor    ymm12, ymm12, ymm13
-        vpand   ymm13, ymm4, [r14 + PL_BL + \j*32]
-        vpor    ymm12, ymm12, ymm13
-        vmovdqa ymm13, [r14 + PL_AL + \j*32]
-        vpandn  ymm15, ymm12, ymm13
-        vpor    ymm14, ymm14, ymm15
-        vpand   ymm13, ymm13, ymm12
-        vmovdqa [r14 + PL_AL + \j*32], ymm13
-        # keep_R = Q_TR | Q_BR | Q_LR | P_TR & (Q_TB | Q_TL) | P_BR & Q_BL
-        vpor    ymm12, ymm2, ymm4
-        vpor    ymm12, ymm12, ymm5
-        vpor    ymm13, ymm0, ymm1
-        vpand   ymm13, ymm13, [r14 + PL_TR + \j*32]
-        vpor    ymm12, ymm12, ymm13
-        vpand   ymm13, ymm3, [r14 + PL_BR + \j*32]
-        vpor    ymm12, ymm12, ymm13
-        vmovdqa ymm13, [r14 + PL_AR + \j*32]
-        vpandn  ymm15, ymm12, ymm13
-        vpor    ymm14, ymm14, ymm15
-        vpand   ymm13, ymm13, ymm12
-        vmovdqa [r14 + PL_AR + \j*32], ymm13
+        vpternlogd ymm\at, ymm2, ymm8, 0xE0              # AT &= keep_T
+        .if \chk
+        vpternlogd ymm14, ymm11, ymm\at, 0xF6            # removed: A | B ^ C
+        .endif
+        # keep_B = P_TB & (Q_TL | Q_TR) | Q_TB | Q_BL | P_BL & Q_LR | Q_BR
+        vpternlogd ymm6, ymm1, ymm8, 0xE0
+        vpternlogd ymm6, ymm0, ymm3, 0xFE
+        vpternlogd ymm6, ymm10, ymm13, 0xF8
+        .if \chk
+        vmovdqa64 ymm11, ymm\ab
+        .endif
+        vpternlogd ymm\ab, ymm6, ymm9, 0xE0
+        .if \chk
+        vpternlogd ymm14, ymm11, ymm\ab, 0xF6
+        .endif
+        # keep_L = P_TL & (Q_TB | Q_TR) | Q_TL | Q_BL | P_BL & Q_BR | Q_LR
+        vpternlogd ymm7, ymm0, ymm8, 0xE0
+        vpternlogd ymm7, ymm1, ymm3, 0xFE
+        vpternlogd ymm7, ymm9, ymm13, 0xF8
+        .if \chk
+        vmovdqa64 ymm11, ymm\al
+        .endif
+        vpternlogd ymm\al, ymm7, ymm10, 0xE0
+        .if \chk
+        vpternlogd ymm14, ymm11, ymm\al, 0xF6
+        .endif
+        # keep_R = P_TR & (Q_TB | Q_TL) | Q_TR | Q_BR | P_BR & Q_BL | Q_LR
+        vpternlogd ymm12, ymm0, ymm1, 0xE0
+        vpternlogd ymm12, ymm8, ymm9, 0xFE
+        vpternlogd ymm12, ymm3, ymm15, 0xF8
+        .if \chk
+        vmovdqa64 ymm11, ymm\ar
+        .endif
+        vpternlogd ymm\ar, ymm12, ymm10, 0xE0
+        .if \chk
+        vpternlogd ymm14, ymm11, ymm\ar, 0xF6
+        .endif
         .endm
 
 
@@ -1004,8 +1103,33 @@ build_topology:
         push    r15
         sub     rsp, 40
         mov     qword ptr [r14 + H_RP], 0
-        vmovdqa ymm6, [rip + idx_up]
-        vmovdqa ymm7, [rip + idx_down]
+# -- from PAT, PAIRB[t] (which of the six door pairs it connects) and GM[t][a] (the
+# doors a is connected to, itself included, or 0 if none)
+        xor     ecx, ecx
+1:      movzx   eax, word ptr [r14 + PAT + rcx*2]
+        mov     edx, 0x08CE                     # bits 1, 2, 3, 6, 7, 11: T-B T-L T-R B-L B-R L-R
+        pext    edx, eax, edx
+        mov     [r14 + PAIRB + rcx], dl
+        xor     edx, edx
+3:      mov     edi, eax
+        and     edi, 15                         # row a
+        popcnt  r9d, edi
+        cmp     r9d, 2
+        jae     4f
+        xor     edi, edi                        # a door connected to nothing
+4:      lea     r9, [rdx + rcx*4]
+        mov     [r14 + GM + r9], dil
+        mov     r9, rdx
+        shl     r9, 6
+        add     r9, rcx
+        mov     [r14 + GMT + r9], dil
+        shr     eax, 4
+        inc     edx
+        cmp     edx, 4
+        jb      3b
+        inc     ecx
+        cmp     rcx, [r14 + H_NT]
+        jb      1b
         xor     r15d, r15d
 .Lbt_type:
         mov     r12, r15
@@ -1021,159 +1145,206 @@ build_topology:
         cmp     ecx, 96
         jb      1b
 
-# -- which of the six door pairs each cell's room connects: a byte per cell, by a
-# 64-entry table lookup (four vpshufb tables selected on the index's high two bits)
-        vbroadcasti128 ymm10, [r14 + PAIRB]
-        vbroadcasti128 ymm11, [r14 + PAIRB + 16]
-        vbroadcasti128 ymm12, [r14 + PAIRB + 32]
-        vbroadcasti128 ymm13, [r14 + PAIRB + 48]
-        vmovdqa ymm8, [rip + nib_lo]
-        vmovdqa ymm9, [rip + hi30]              # 0x30: the high two bits of a 6-bit index
-        mov     rcx, [r14 + H_NC]
-        xor     esi, esi
-2:      vmovdqu ymm0, [r12 + rsi]
-        vpand   ymm1, ymm0, ymm8
-        vpand   ymm2, ymm0, ymm9
-        vpshufb ymm3, ymm10, ymm1
-        vpshufb ymm4, ymm11, ymm1
-        vpcmpeqb ymm5, ymm2, [rip + hi10]
-        vpblendvb ymm3, ymm3, ymm4, ymm5
-        vpshufb ymm4, ymm12, ymm1
-        vpcmpeqb ymm5, ymm2, [rip + hi20]
-        vpblendvb ymm3, ymm3, ymm4, ymm5
-        vpshufb ymm4, ymm13, ymm1
-        vpcmpeqb ymm5, ymm2, ymm9
-        vpblendvb ymm3, ymm3, ymm4, ymm5
-        vmovdqu [r14 + PAIRC + rsi], ymm3
-        add     esi, 32
-        cmp     esi, ecx
-        jb      2b
-# -- the six pair bitmaps: bit k of a row's bytes becomes the row's dword in bitmap k
-        mov     eax, [r14 + H_SIDE]
-        mov     edx, -1
-        bzhi    edx, edx, eax                   # the n low bits
-        lea     rsi, [r14 + PAIRC]
+# -- the six pair bitmaps, a row at a time: the row's room indices through PAIRB
+# (vpermi2b, a 64-entry byte table in two ymm), then bit k of those bytes is the row's
+# dword in bitmap k (vptestmb under the n-column mask, kmovd straight to memory)
+        vmovdqu ymm10, [r14 + PAIRB]
+        vmovdqu ymm11, [r14 + PAIRB + 32]
+        vmovdqa ymm12, [rip + bytes01]
+        vpaddb  ymm13, ymm12, ymm12             # 2
+        vpaddb  ymm14, ymm13, ymm13             # 4
+        vpaddb  ymm15, ymm14, ymm14             # 8
+        vpaddb  ymm8, ymm15, ymm15              # 16
+        vpaddb  ymm9, ymm8, ymm8                # 32
+        mov     rdx, [r14 + H_SIDE]
+        mov     eax, -1
+        bzhi    eax, eax, edx
+        kmovd   k7, eax                         # the n columns
+        mov     rsi, r12
         xor     ecx, ecx                        # row
 3:      vmovdqu ymm0, [rsi]
-        vpsllw  ymm1, ymm0, 7
-        vpmovmskb eax, ymm1
-        and     eax, edx
-        mov     [r14 + PL_TB + rcx*4], eax
-        vpsllw  ymm1, ymm0, 6
-        vpmovmskb eax, ymm1
-        and     eax, edx
-        mov     [r14 + PL_TL + rcx*4], eax
-        vpsllw  ymm1, ymm0, 5
-        vpmovmskb eax, ymm1
-        and     eax, edx
-        mov     [r14 + PL_TR + rcx*4], eax
-        vpsllw  ymm1, ymm0, 4
-        vpmovmskb eax, ymm1
-        and     eax, edx
-        mov     [r14 + PL_BL + rcx*4], eax
-        vpsllw  ymm1, ymm0, 3
-        vpmovmskb eax, ymm1
-        and     eax, edx
-        mov     [r14 + PL_BR + rcx*4], eax
-        vpsllw  ymm1, ymm0, 2
-        vpmovmskb eax, ymm1
-        and     eax, edx
-        mov     [r14 + PL_LR + rcx*4], eax
-        add     rsi, [r14 + H_SIDE]
+        vpermi2b ymm0, ymm10, ymm11
+        vptestmb k1{k7}, ymm0, ymm12
+        kmovd   [r14 + PL_TB + rcx*4], k1
+        vptestmb k1{k7}, ymm0, ymm13
+        kmovd   [r14 + PL_TL + rcx*4], k1
+        vptestmb k1{k7}, ymm0, ymm14
+        kmovd   [r14 + PL_TR + rcx*4], k1
+        vptestmb k1{k7}, ymm0, ymm15
+        kmovd   [r14 + PL_BL + rcx*4], k1
+        vptestmb k1{k7}, ymm0, ymm8
+        kmovd   [r14 + PL_BR + rcx*4], k1
+        vptestmb k1{k7}, ymm0, ymm9
+        kmovd   [r14 + PL_LR + rcx*4], k1
+        add     rsi, rdx
         inc     ecx
-        cmp     rcx, [r14 + H_SIDE]
+        cmp     rcx, rdx
         jb      3b
-# -- a door is alive if its room connects it to another door
-        xor     ecx, ecx
-4:      vmovdqa ymm0, [r14 + PL_TB + rcx]
-        vmovdqa ymm1, [r14 + PL_TL + rcx]
-        vmovdqa ymm2, [r14 + PL_TR + rcx]
-        vmovdqa ymm3, [r14 + PL_BL + rcx]
-        vmovdqa ymm4, [r14 + PL_BR + rcx]
-        vmovdqa ymm5, [r14 + PL_LR + rcx]
-        vpor    ymm8, ymm0, ymm1
-        vpor    ymm8, ymm8, ymm2
-        vmovdqa [r14 + PL_AT + rcx], ymm8
-        vpor    ymm8, ymm0, ymm3
-        vpor    ymm8, ymm8, ymm4
-        vmovdqa [r14 + PL_AB + rcx], ymm8
-        vpor    ymm8, ymm1, ymm3
-        vpor    ymm8, ymm8, ymm5
-        vmovdqa [r14 + PL_AL + rcx], ymm8
-        vpor    ymm8, ymm2, ymm4
-        vpor    ymm8, ymm8, ymm5
-        vmovdqa [r14 + PL_AR + rcx], ymm8
-        add     ecx, 32
-        cmp     ecx, 96
-        jb      4b
+# -- a door is alive if its room connects it to another door: the alive bitmaps go
+# straight into ymm16-27 (AT, AB, AL, AR, three slices each) for the peeling
+        vmovdqa ymm0, [r14 + PL_TB + 0*32]
+        vmovdqa ymm1, [r14 + PL_TL + 0*32]
+        vmovdqa ymm2, [r14 + PL_TR + 0*32]
+        vmovdqa ymm3, [r14 + PL_BL + 0*32]
+        vmovdqa ymm4, [r14 + PL_BR + 0*32]
+        vmovdqa ymm5, [r14 + PL_LR + 0*32]
+        vpord   ymm16, ymm0, ymm1
+        vpord   ymm16, ymm16, ymm2
+        vpord   ymm19, ymm0, ymm3
+        vpord   ymm19, ymm19, ymm4
+        vpord   ymm22, ymm1, ymm3
+        vpord   ymm22, ymm22, ymm5
+        vpord   ymm25, ymm2, ymm4
+        vpord   ymm25, ymm25, ymm5
+        vmovdqa ymm0, [r14 + PL_TB + 1*32]
+        vmovdqa ymm1, [r14 + PL_TL + 1*32]
+        vmovdqa ymm2, [r14 + PL_TR + 1*32]
+        vmovdqa ymm3, [r14 + PL_BL + 1*32]
+        vmovdqa ymm4, [r14 + PL_BR + 1*32]
+        vmovdqa ymm5, [r14 + PL_LR + 1*32]
+        vpord   ymm17, ymm0, ymm1
+        vpord   ymm17, ymm17, ymm2
+        vpord   ymm20, ymm0, ymm3
+        vpord   ymm20, ymm20, ymm4
+        vpord   ymm23, ymm1, ymm3
+        vpord   ymm23, ymm23, ymm5
+        vpord   ymm26, ymm2, ymm4
+        vpord   ymm26, ymm26, ymm5
+        vmovdqa ymm0, [r14 + PL_TB + 2*32]
+        vmovdqa ymm1, [r14 + PL_TL + 2*32]
+        vmovdqa ymm2, [r14 + PL_TR + 2*32]
+        vmovdqa ymm3, [r14 + PL_BL + 2*32]
+        vmovdqa ymm4, [r14 + PL_BR + 2*32]
+        vmovdqa ymm5, [r14 + PL_LR + 2*32]
+        vpord   ymm18, ymm0, ymm1
+        vpord   ymm18, ymm18, ymm2
+        vpord   ymm21, ymm0, ymm3
+        vpord   ymm21, ymm21, ymm4
+        vpord   ymm24, ymm1, ymm3
+        vpord   ymm24, ymm24, ymm5
+        vpord   ymm27, ymm2, ymm4
+        vpord   ymm27, ymm27, ymm5
 
 # -- peel the dead ends: a door stays alive while its group has two doors on alive
 # junctions.  ymm14 collects the bits removed in a round; stop when there are none.
+        vpxord  ymm28, ymm28, ymm28
+        vpbroadcastd ymm29, [r14 + CP_COL0]     # bit 0 in every row
+        vpbroadcastd ymm30, [r14 + CP_COLLAST]  # bit n-1
 .Lpeel:
+        PEEL_SLICE 0, 16, 19, 22, 25, 28, 17, 0   # two rounds per test: the extra round
+        PEEL_SLICE 1, 17, 20, 23, 26, 19, 18, 0   # at the fixpoint changes nothing
+        PEEL_SLICE 2, 18, 21, 24, 27, 20, 28, 0
         vpxor   ymm14, ymm14, ymm14
-        PEEL_SLICE 0
-        PEEL_SLICE 1
-        PEEL_SLICE 2
+        PEEL_SLICE 0, 16, 19, 22, 25, 28, 17, 1
+        PEEL_SLICE 1, 17, 20, 23, 26, 19, 18, 1
+        PEEL_SLICE 2, 18, 21, 24, 27, 20, 28, 1
         vptest  ymm14, ymm14
         jnz     .Lpeel
-
 # -- an outer-wall door still alive is one that reaches another outer-wall door
-        mov     rcx, [r14 + H_HALF]
-        mov     eax, 1
-        shlx    eax, eax, ecx
-        not     eax                             # every bit but the middle
-        test    [r14 + PL_AT], eax
+        vpxor   ymm0, ymm0, ymm0
+        vpternlogd ymm0, ymm16, [r14 + CP_WT + 0*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm19, [r14 + CP_WB + 0*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm22, [r14 + CP_WL + 0*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm25, [r14 + CP_WR + 0*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm17, [r14 + CP_WT + 1*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm20, [r14 + CP_WB + 1*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm23, [r14 + CP_WL + 1*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm26, [r14 + CP_WR + 1*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm18, [r14 + CP_WT + 2*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm21, [r14 + CP_WB + 2*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm24, [r14 + CP_WL + 2*32], 0xF8   # A | B & C
+        vpternlogd ymm0, ymm27, [r14 + CP_WR + 2*32], 0xF8   # A | B & C
+        vptest  ymm0, ymm0
         jnz     .Lbt_err5
-        mov     rdx, [r14 + H_SIDE]
-        dec     rdx
-        test    [r14 + PL_AB + rdx*4], eax
-        jnz     .Lbt_err5
-        mov     eax, 1
-        shlx    eax, eax, edx                   # bit n-1
-        xor     edx, edx
-5:      cmp     edx, ecx
-        je      6f
-        test    byte ptr [r14 + PL_AL + rdx*4], 1
-        jnz     .Lbt_err5
-        test    [r14 + PL_AR + rdx*4], eax
-        jnz     .Lbt_err5
-6:      inc     edx
-        cmp     rdx, [r14 + H_SIDE]
-        jb      5b
+        vmovdqa64 [r14 + PL_AT + 0*32], ymm16
+        vmovdqa64 [r14 + PL_AB + 0*32], ymm19
+        vmovdqa64 [r14 + PL_AL + 0*32], ymm22
+        vmovdqa64 [r14 + PL_AR + 0*32], ymm25
+        vmovdqa64 [r14 + PL_AT + 1*32], ymm17
+        vmovdqa64 [r14 + PL_AB + 1*32], ymm20
+        vmovdqa64 [r14 + PL_AL + 1*32], ymm23
+        vmovdqa64 [r14 + PL_AR + 1*32], ymm26
+        vmovdqa64 [r14 + PL_AT + 2*32], ymm18
+        vmovdqa64 [r14 + PL_AB + 2*32], ymm21
+        vmovdqa64 [r14 + PL_AL + 2*32], ymm24
+        vmovdqa64 [r14 + PL_AR + 2*32], ymm27
 
-# -- the alive doors per cell as a byte: spread each bitmap row to 32 bytes
-        vmovdqa ymm8, [rip + spread]
-        vmovdqa ymm9, [rip + bitsel]
+# -- the alive doors per cell as a byte: each bitmap row as a mask, merged into the
+# row's bytes with a masked vpaddb of its door bit.  Then EXITS, per (cell, door): the
+# cell's room's group of that door (GMT through vpermi2b), AND alive, minus the door
+# itself, one vpternlogd; the four door vectors interleaved to (cell, door) order by
+# two vpermi2b over [e0|e1] and [e2|e3].  FIRSTF is EXITS through FTAB (vpshufb).
+        vmovdqa ymm8, [rip + bytes01]
+        vpaddb  ymm9, ymm8, ymm8                # 2
+        vpaddb  ymm10, ymm9, ymm9               # 4
+        vpaddb  ymm11, ymm10, ymm10             # 8
+        vmovdqu64 ymm16, [r14 + GMT]
+        vmovdqu64 ymm17, [r14 + GMT + 32]
+        vmovdqu64 ymm18, [r14 + GMT + 64]
+        vmovdqu64 ymm19, [r14 + GMT + 96]
+        vmovdqu64 ymm20, [r14 + GMT + 128]
+        vmovdqu64 ymm21, [r14 + GMT + 160]
+        vmovdqu64 ymm22, [r14 + GMT + 192]
+        vmovdqu64 ymm23, [r14 + GMT + 224]
+        vmovdqa64 zmm24, [rip + ilv_lo]
+        vmovdqa64 zmm25, [rip + ilv_hi]
+        vbroadcasti32x4 zmm26, [r14 + FTAB]
+        vpxord  zmm31, zmm31, zmm31
         lea     rdi, [r14 + ALIVE]
+        lea     r8, [r14 + EXITS]
+        mov     rsi, r12
+        mov     rdx, [r14 + H_SIDE]
         xor     ecx, ecx
-7:      vpbroadcastd ymm0, dword ptr [r14 + PL_AT + rcx*4]
-        vpshufb ymm0, ymm0, ymm8
-        vpand   ymm0, ymm0, ymm9
-        vpcmpeqb ymm0, ymm0, ymm9
-        vpand   ymm0, ymm0, [rip + bytes01]
-        vpbroadcastd ymm1, dword ptr [r14 + PL_AB + rcx*4]
-        vpshufb ymm1, ymm1, ymm8
-        vpand   ymm1, ymm1, ymm9
-        vpcmpeqb ymm1, ymm1, ymm9
-        vpand   ymm1, ymm1, [rip + bytes02]
-        vpor    ymm0, ymm0, ymm1
-        vpbroadcastd ymm1, dword ptr [r14 + PL_AL + rcx*4]
-        vpshufb ymm1, ymm1, ymm8
-        vpand   ymm1, ymm1, ymm9
-        vpcmpeqb ymm1, ymm1, ymm9
-        vpand   ymm1, ymm1, [rip + bytes04]
-        vpor    ymm0, ymm0, ymm1
-        vpbroadcastd ymm1, dword ptr [r14 + PL_AR + rcx*4]
-        vpshufb ymm1, ymm1, ymm8
-        vpand   ymm1, ymm1, ymm9
-        vpcmpeqb ymm1, ymm1, ymm9
-        vpand   ymm1, ymm1, [rip + bytes08]
-        vpor    ymm0, ymm0, ymm1
+7:      kmovd   k1, [r14 + PL_AT + rcx*4]
+        kmovd   k2, [r14 + PL_AB + rcx*4]
+        kmovd   k3, [r14 + PL_AL + rcx*4]
+        kmovd   k4, [r14 + PL_AR + rcx*4]
+        kord    k5, k1, k2
+        kord    k6, k3, k4
+        kortestd k5, k6
+        jz      8f                              # nothing alive in the row: zeros
+        vmovdqu8 ymm0{k1}{z}, ymm8
+        vpaddb  ymm0{k2}, ymm0, ymm9
+        vpaddb  ymm0{k3}, ymm0, ymm10
+        vpaddb  ymm0{k4}, ymm0, ymm11
         vmovdqu [rdi], ymm0
-        add     rdi, [r14 + H_SIDE]
+        vmovdqu ymm1, [rsi]                     # the row's room types
+        vmovdqa ymm2, ymm1
+        vpermi2b ymm2, ymm16, ymm17             # door T's group
+        vpternlogd ymm2, ymm0, [rip + not_t]{1to8}, 0x80
+        vmovdqa ymm3, ymm1
+        vpermi2b ymm3, ymm18, ymm19
+        vpternlogd ymm3, ymm0, [rip + not_b]{1to8}, 0x80
+        vmovdqa ymm4, ymm1
+        vpermi2b ymm4, ymm20, ymm21
+        vpternlogd ymm4, ymm0, [rip + not_l]{1to8}, 0x80
+        vmovdqa ymm5, ymm1
+        vpermi2b ymm5, ymm22, ymm23
+        vpternlogd ymm5, ymm0, [rip + not_r]{1to8}, 0x80
+        vinserti64x4 zmm2, zmm2, ymm3, 1
+        vinserti64x4 zmm4, zmm4, ymm5, 1
+        vmovdqa64 zmm6, zmm24
+        vpermi2b zmm6, zmm2, zmm4               # cells 0..15, four doors each
+        vmovdqa64 zmm7, zmm25
+        vpermi2b zmm7, zmm2, zmm4               # cells 16..31
+        vmovdqu64 [r8], zmm6
+        vmovdqu64 [r8 + 64], zmm7
+        vpshufb zmm6, zmm26, zmm6
+        vpshufb zmm7, zmm26, zmm7
+        vmovdqu64 [r8 + FIRSTF - EXITS], zmm6
+        vmovdqu64 [r8 + FIRSTF - EXITS + 64], zmm7
+9:      add     rdi, rdx
+        add     rsi, rdx
+        lea     r8, [r8 + rdx*4]
         inc     ecx
-        cmp     rcx, [r14 + H_SIDE]
+        cmp     rcx, rdx
         jb      7b
+        jmp     .Lbt_search
+8:      vmovdqu64 [rdi], ymm31                   # (a dead cell's FIRSTF is never read)
+        vmovdqu64 [r8], zmm31
+        vmovdqu64 [r8 + 64], zmm31
+        jmp     9b
+.Lbt_search:
 
 # -- the searches from the four middle doors
         mov     rax, [r14 + H_STAMP]
@@ -1193,6 +1364,71 @@ build_topology:
         inc     r15d
         cmp     r15, [r14 + H_NT]
         jb      .Lbt_type
+
+# -- the level program, from ROUTES and the pool: per routed (type, pair) the record,
+# then the crossings as byte offsets (x8), padded to a multiple of four with offset 0,
+# a diagonal entry of room type 0, always 0.  A pair with no route goes on the fill
+# list instead: both buffers still hold whatever it was before the routes changed, so
+# the next two levels store infinity there.
+        lea     rdi, [r14 + PROG + PROG_REC]
+        lea     r11, [r14 + PROG]               # the fill list
+        lea     r8, [r14 + ROUTES]
+        xor     r15d, r15d                      # type*128
+        mov     rbx, [r14 + H_NT]
+        shl     rbx, 7
+        lea     r10, [rip + pair_off]
+.Lpg_type:
+        xor     ecx, ecx                        # pair
+.Lpg_pair:
+        mov     edx, [r8 + R_CNT]
+        mov     rax, [r8 + R_CONST]
+        mov     esi, [r8 + R_OFF]
+        test    edx, edx
+        jz      3f
+        lea     ebp, [rdx + 3]
+        shr     ebp, 2
+        mov     [rdi], bp
+        movzx   eax, byte ptr [r10 + rcx*2]
+        add     eax, r15d
+        mov     [rdi + 2], ax
+        movzx   eax, byte ptr [r10 + rcx*2 + 1]
+        add     eax, r15d
+        mov     [rdi + 4], ax
+        mov     rax, [r8 + R_CONST]
+        mov     [rdi + 8], rax
+        add     rdi, 16
+        lea     rsi, [r14 + RPOOL + rsi*2]
+        xor     r9d, r9d
+1:      cmp     r9d, edx
+        jae     2f
+        vmovdqu ymm0, [rsi + r9*2]
+        vpsllw  ymm0, ymm0, 3
+        vmovdqu [rdi + r9*2], ymm0
+        add     r9d, 16
+        jmp     1b
+2:      mov     qword ptr [rdi + rdx*2], 0      # the padding
+        lea     rdi, [rdi + rbp*8]
+        jmp     4f
+3:      movzx   eax, byte ptr [r10 + rcx*2]     # no route: fill both entries
+        add     eax, r15d
+        mov     [r11], ax
+        movzx   eax, byte ptr [r10 + rcx*2 + 1]
+        add     eax, r15d
+        mov     [r11 + 2], ax
+        add     r11, 4
+4:      add     r8, 16
+        inc     ecx
+        cmp     ecx, 6
+        jb      .Lpg_pair
+        sub     r15d, -128
+        cmp     r15, rbx
+        jb      .Lpg_type
+        mov     [r14 + H_PEND], rdi
+        lea     rax, [r14 + PROG]
+        sub     r11, rax
+        shr     r11, 1
+        mov     [r14 + H_FILLN], r11
+        mov     qword ptr [r14 + H_FILLLV], 2
         xor     eax, eax
 .Lbt_ret:
         add     rsp, 40
@@ -1207,185 +1443,232 @@ build_topology:
         jmp     .Lbt_ret
 
 
-# One door of a cell: the alive junctions reachable through it.  esi = cell*4 + door
-# or NONE, edi = the junction being expanded, ecx/edx/eax/ebp scratch.
-        .macro  EXPAND
-        cmp     esi, NONE
-        je      9f
-        mov     ecx, esi
-        shr     ecx, 2                          # the cell
-        and     esi, 3                          # the door we came in by
-        movzx   edx, byte ptr [r12 + rcx]       # its room type
-        lea     eax, [rsi + rdx*4]
-        movzx   eax, byte ptr [r14 + GM + rax]  # the doors it is connected to
-        and     al, [r14 + ALIVE + rcx]         # that survived the peeling
-        btr     eax, esi
-        test    eax, eax
-        jz      9f
-        shl     edx, 4
-        lea     edx, [rdx + rsi*4]              # type*16 + in*4: the crossing, minus the exit
-2:      tzcnt   esi, eax                        # exit door b
-        blsr    eax, eax
-        lea     ebp, [rsi + rcx*4]
-        movzx   ebp, word ptr [r14 + CELLJ + rbp*2]     # junction y
-        cmp     [r14 + VIS + rbp*2], bx
-        jne     3f
-        cmp     bp, [r14 + PAR + rdi*2]         # our parent
-        je      4f
-        cmp     [r14 + PC + rbp*2], cx          # or reached through this same cell
-        je      4f
-        mov     eax, 6                          # neither: a cycle
-        jmp     .Lts_ret
-3:      mov     [r14 + VIS + rbp*2], bx
-        mov     [r14 + PAR + rbp*2], di
-        mov     [r14 + PC + rbp*2], cx
-        add     edx, esi
-        mov     [r14 + ERC + rbp*2], dx
-        sub     edx, esi
-        mov     [r8 + r10*2], bp
-        inc     r10d
-4:      test    eax, eax
-        jnz     2b
-9:
-        .endm
-
-# try_source: a breadth-first search over the alive junctions from middle door edi
-# (index esi), unless it is dead or already reached, then the routes between the
-# middle doors of its component.  eax = 0 or an error.
+# try_source: a depth-first search over the alive junctions from middle door edi
+# (index esi, the root), unless it is dead or already reached, then the routes
+# between the middle doors of its component.  eax = 0 or an error.
+# The search keeps its path from the root in PATH, one crossing (type*16 + in*4 +
+# out, a DA/DB index) per cell, and the open cells' remaining exits on a stack.  An
+# exit through a junction seen before can only mean a cycle.  An exit onto the outer
+# wall is a middle door t (the peeling left no other): PATH is then the route from the
+# root to t and is copied into the pool.  The route between two other middle doors
+# t1, t2 is read off their two routes from the root: they agree up to some cell, which
+# both enter by the same door and leave by different ones (b1, b2); that cell becomes
+# one crossing b1 -> b2 and the two tails follow it.
 try_source:
         movzx   eax, word ptr [r14 + VIS + rdi*2]
         cmp     rax, [r14 + H_SBASE]
         ja      .Lts_ok                         # part of a component already searched
-        movzx   eax, word ptr [r14 + JINC + rdi*4]      # its single (cell, door)
-        mov     ecx, eax
+        movzx   r11d, word ptr [r14 + H_TINC + rsi*2]   # its single (cell, door)
+        mov     ecx, r11d
         shr     ecx, 2
-        and     eax, 3
-        movzx   edx, byte ptr [r14 + ALIVE + rcx]
-        bt      edx, eax
+        mov     edx, r11d
+        and     edx, 3
+        movzx   eax, byte ptr [r14 + ALIVE + rcx]
+        bt      eax, edx
         jnc     .Lts_ok                         # the door leads nowhere
+        mov     [r14 + TROOT], esi
+        mov     dword ptr [r14 + TROUTE + 4], 0 # no routes from the root yet
+        mov     dword ptr [r14 + TROUTE + 12], 0
+        mov     dword ptr [r14 + TROUTE + 20], 0
+        mov     dword ptr [r14 + TROUTE + 28], 0
         mov     ebx, [r14 + H_STAMP]
         inc     ebx
         mov     [r14 + H_STAMP], ebx            # this search's stamp
-        lea     r8, [r14 + QUEUE]
-        mov     [r8], di
-        xor     r9d, r9d                        # head
-        mov     r10d, 1                         # tail
         mov     [r14 + VIS + rdi*2], bx
-        mov     word ptr [r14 + PAR + rdi*2], NONE
-        mov     word ptr [r14 + PC + rdi*2], NONE
-.Lq_pop:
-        cmp     r9d, r10d
-        jae     .Lq_done
-        movzx   edi, word ptr [r8 + r9*2]
-        inc     r9d
-        mov     r11d, [r14 + JINC + rdi*4]      # its two incidences
-        movzx   esi, r11w
-        EXPAND
-        mov     esi, r11d
-        shr     esi, 16
-        EXPAND
-        jmp     .Lq_pop
-.Lq_done:
-        lea     r8, [rip + pair_a]
-        lea     r9, [rip + pair_b]
-        xor     ecx, ecx
-.Lpairs:
-        movzx   edi, byte ptr [r8 + rcx]
-        movzx   esi, byte ptr [r9 + rcx]
-        movzx   edx, word ptr [r14 + H_TERM + rdi*2]
-        cmp     [r14 + VIS + rdx*2], bx         # both middle doors in this component?
-        jne     1f
-        movzx   edx, word ptr [r14 + H_TERM + rsi*2]
-        cmp     [r14 + VIS + rdx*2], bx
-        jne     1f
-        push    rcx
-        push    r8
-        push    r9
-        call    route_pair
-        pop     r9
-        pop     r8
-        pop     rcx
+        lea     r8, [r14 + QUEUE]
+        xor     r10d, r10d                      # depth of the current cell on the path
+        xor     r13d, r13d                      # open cells on the stack
+# Along a corridor the next (cell, door) is this cell*4 + FIRSTF: one load and an add
+# per cell on the dependency chain.  The junction itself comes from CJN off the chain.
+.Ldfs_enter:                                    # r11d: the (cell, door) to enter by
+        movsx   ebp, byte ptr [r14 + FIRSTF + r11]      # the first exit's far side - cell*4
+        movzx   eax, byte ptr [r14 + EXITS + r11]       # the alive doors it leads on to
+        mov     ecx, r11d
+        shr     ecx, 2                          # the cell
+        mov     r9d, r11d
+        and     r9d, -4                         # cell*4
+        and     r11d, 3                         # the door we came in by
+        movzx   edx, byte ptr [r12 + rcx]       # its room type
+        shl     edx, 4
+        lea     edx, [rdx + r11*4]              # type*16 + in*4: the crossing, minus the exit
+        lea     r11d, [rbp + r9]                # where the first exit leads
+        tzcnt   esi, eax                        # exit door b
+        jc      .Ldfs_up                        # no exit at all
+        blsr    eax, eax
+        lea     ebp, [rsi + r9]
+        mov     ecx, [r14 + CJN + rbp*4]        # junction y (its far side is r11d)
+        movzx   ebp, cx
+        cmp     ecx, NONE << 16
+        jb      .Ldfs_take
+        mov     r11d, NONE                      # unless it is on the outer wall
+        jmp     .Ldfs_take
+.Ldfs_exit:
         test    eax, eax
-        jnz     .Lts_ret
-1:      inc     ecx
-        cmp     ecx, 6
-        jb      .Lpairs
+        jz      .Ldfs_up
+        tzcnt   esi, eax                        # exit door b
+        blsr    eax, eax
+        lea     ebp, [rsi + r9]
+        mov     r11d, [r14 + CJN + rbp*4]       # junction y, and its far side
+        movzx   ebp, r11w
+        shr     r11d, 16
+.Ldfs_take:                                     # ebp junction y, r11d its far side
+        cmp     [r14 + VIS + rbp*2], bx
+        je      .Lts_cycle                      # seen before: a cycle
+        mov     [r14 + VIS + rbp*2], bx
+        add     esi, edx
+        mov     [r14 + PATH + r10*2], si        # the crossing on the path
+        cmp     r11d, NONE
+        je      .Ldfs_door                      # the outer wall: a middle door
+        test    eax, eax
+        jz      1f
+        mov     [r8 + r13*8], al                # a branch: this cell stays open
+        mov     [r8 + r13*8 + 2], dx
+        mov     [r8 + r13*8 + 4], r9w
+        mov     [r8 + r13*8 + 6], r10w
+        inc     r13d
+1:      inc     r10d
+        jmp     .Ldfs_enter
+.Ldfs_up:
+        test    r13d, r13d
+        jz      .Ldfs_done
+        dec     r13d
+        movzx   eax, byte ptr [r8 + r13*8]
+        movzx   edx, word ptr [r8 + r13*8 + 2]
+        movzx   r9d, word ptr [r8 + r13*8 + 4]
+        movzx   r10d, word ptr [r8 + r13*8 + 6]
+        jmp     .Ldfs_exit
+.Ldfs_door:                                     # junction ebp is a middle door: which?
+        xor     ecx, ecx
+1:      cmp     bp, [r14 + H_TERM + rcx*2]
+        je      2f
+        inc     ecx
+        cmp     ecx, 4
+        jb      1b
+        jmp     .Lts_cycle                      # cannot happen after the wall check
+2:      mov     rdi, [r14 + H_RP]               # copy PATH[0..depth] into the pool
+        lea     esi, [r10 + 1]                  # crossings
+        lea     r11, [rdi + rsi]
+        cmp     r11, RPOOL_CAP
+        jae     .Lts_full
+        mov     [r14 + H_RP], r11
+        mov     [r14 + TROUTE + rcx*8], edi
+        mov     [r14 + TROUTE + rcx*8 + 4], esi
+        lea     r11, [r14 + RPOOL + rdi*2]
+        xor     ebp, ebp
+3:      vmovdqu ymm0, [r14 + PATH + rbp*2]      # 16 at a time; the excess is overwritten later
+        vmovdqu [r11 + rbp*2], ymm0
+        add     ebp, 16
+        cmp     ebp, esi
+        jb      3b
+        mov     ebp, [r14 + TROOT]              # the route root -> door ecx (root < ecx)
+        lea     ebp, [rcx + rbp*4]
+        lea     r11, [rip + pair_index]
+        movzx   ebp, byte ptr [r11 + rbp]
+        shl     ebp, 4
+        imul    r11d, r15d, 96
+        add     ebp, r11d
+        mov     [r14 + ROUTES + rbp + R_OFF], edi
+        mov     [r14 + ROUTES + rbp + R_CNT], esi
+        dec     esi
+        mov     [r14 + ROUTES + rbp + R_CONST], rsi     # one step per junction between crossings
+        jmp     .Ldfs_exit
+
+.Ldfs_done:                                     # routes between two non-root middle doors
+        mov     ecx, [r14 + TROOT]
+        inc     ecx                             # t1
+.Lts_t1:
+        cmp     ecx, 3
+        jae     .Lts_ok
+        cmp     dword ptr [r14 + TROUTE + rcx*8 + 4], 0
+        je      .Lts_t1next
+        lea     edx, [rcx + 1]                  # t2
+.Lts_t2:
+        cmp     dword ptr [r14 + TROUTE + rdx*8 + 4], 0
+        je      .Lts_t2next
+        mov     esi, [r14 + TROUTE + rcx*8]
+        lea     rsi, [r14 + RPOOL + rsi*2]      # route root -> t1
+        mov     edi, [r14 + TROUTE + rdx*8]
+        lea     rdi, [r14 + RPOOL + rdi*2]      # route root -> t2
+        mov     r8d, [r14 + TROUTE + rcx*8 + 4]
+        mov     r9d, [r14 + TROUTE + rdx*8 + 4]
+        xor     ebp, ebp                        # the first crossing where they differ
+4:      vmovdqu ymm0, [rsi + rbp*2]
+        vpcmpneqw k1, ymm0, [rdi + rbp*2]
+        kmovd   eax, k1
+        test    eax, eax
+        jnz     5f
+        add     ebp, 16
+        jmp     4b
+5:      tzcnt   eax, eax
+        add     ebp, eax
+        cmp     ebp, r8d
+        jae     .Lts_cycle                      # one route a prefix of the other: impossible in a tree
+        cmp     ebp, r9d
+        jae     .Lts_cycle
+        sub     r8d, ebp                        # tail lengths, the shared cell included
+        sub     r9d, ebp
+        lea     rsi, [rsi + rbp*2]
+        lea     rdi, [rdi + rbp*2]
+        mov     r10, [r14 + H_RP]
+        lea     r11, [r10 + r8]
+        add     r11, r9
+        dec     r11
+        cmp     r11, RPOOL_CAP
+        jae     .Lts_full
+        mov     [r14 + H_RP], r11
+        lea     r11, [r14 + RPOOL + r10*2]      # the new route
+        movzx   eax, word ptr [rsi]             # type*16 + a*4 + b1
+        movzx   ebp, word ptr [rdi]             # type*16 + a*4 + b2
+        and     ebp, 3
+        push    rbx
+        mov     ebx, eax
+        and     ebx, 3
+        and     eax, -16
+        lea     eax, [rax + rbx*4]
+        add     eax, ebp
+        pop     rbx
+        mov     [r11], ax                       # the shared cell, crossed b1 -> b2
+        add     r11, 2
+        mov     ebp, 1                          # t1's tail
+6:      cmp     ebp, r8d
+        jae     7f
+        vmovdqu ymm0, [rsi + rbp*2]
+        vmovdqu [r11 + rbp*2 - 2], ymm0
+        add     ebp, 16
+        jmp     6b
+7:      lea     r11, [r11 + r8*2 - 2]
+        mov     ebp, 1                          # t2's tail
+8:      cmp     ebp, r9d
+        jae     9f
+        vmovdqu ymm0, [rdi + rbp*2]
+        vmovdqu [r11 + rbp*2 - 2], ymm0
+        add     ebp, 16
+        jmp     8b
+9:      lea     r11d, [rdx + rcx*4]             # the pair's ROUTES entry
+        lea     rax, [rip + pair_index]
+        movzx   r11d, byte ptr [rax + r11]
+        shl     r11d, 4
+        imul    eax, r15d, 96
+        add     r11d, eax
+        mov     [r14 + ROUTES + r11 + R_OFF], r10d
+        lea     eax, [r8 + r9 - 1]
+        mov     [r14 + ROUTES + r11 + R_CNT], eax
+        dec     eax
+        mov     [r14 + ROUTES + r11 + R_CONST], rax
+.Lts_t2next:
+        inc     edx
+        cmp     edx, 4
+        jb      .Lts_t2
+.Lts_t1next:
+        inc     ecx
+        jmp     .Lts_t1
 .Lts_ok:
         xor     eax, eax
-.Lts_ret:
         ret
-
-
-# route_pair: the route between middle doors edi < esi (pair index ecx) of room type
-# r15, from the parent chains of the last search.  eax = 0 or 7 (pool full).
-route_pair:
-        mov     eax, [r14 + H_STAMP]
-        inc     eax
-        mov     [r14 + H_STAMP], eax            # marks the chain from door i to the root
-        movzx   edx, word ptr [r14 + H_TERM + rdi*2]
-        mov     r8d, edx
-1:      mov     [r14 + MARK + rdx*2], ax
-        movzx   edx, word ptr [r14 + PAR + rdx*2]
-        cmp     edx, NONE
-        jne     1b
-        mov     r9, [r14 + H_RP]                # the route starts here
-        mov     r10, r9
-        movzx   edx, word ptr [r14 + H_TERM + rsi*2]
-        mov     r11d, NONE                      # the last junction before the meeting point, u's side
-2:      cmp     [r14 + MARK + rdx*2], ax
-        je      3f
-        cmp     r10, RPOOL_CAP
-        jae     .Lrp_full
-        movzx   ebp, word ptr [r14 + ERC + rdx*2]
-        mov     [r14 + RPOOL + r10*2], bp
-        inc     r10
-        mov     r11d, edx
-        movzx   edx, word ptr [r14 + PAR + rdx*2]
-        jmp     2b
-3:      mov     ebp, edx                        # the meeting junction
-        mov     r13, r10                        # u's side ends here
-        mov     edx, r8d
-        mov     r8d, NONE                       # the last junction before it, i's side
-4:      cmp     edx, ebp
-        je      5f
-        cmp     r10, RPOOL_CAP
-        jae     .Lrp_full
-        movzx   eax, word ptr [r14 + ERC + rdx*2]
-        mov     [r14 + RPOOL + r10*2], ax
-        inc     r10
-        mov     r8d, edx
-        movzx   edx, word ptr [r14 + PAR + rdx*2]
-        jmp     4b
-5:      cmp     r8d, NONE
-        je      6f
-        cmp     r11d, NONE
-        je      6f
-        movzx   eax, word ptr [r14 + PC + r8*2]
-        cmp     ax, [r14 + PC + r11*2]
-        jne     6f                              # the chains meet at a junction, fine
-        movzx   eax, word ptr [r14 + ERC + r8*2]        # type*16 + a*4 + b1
-        movzx   edx, word ptr [r14 + ERC + r11*2]       # type*16 + a*4 + b2
-        and     edx, 3
-        mov     ebp, eax
-        and     ebp, 3
-        and     eax, -16
-        lea     eax, [rax + rbp*4]
-        add     eax, edx                        # one crossing b1 -> b2 instead of two via a
-        mov     [r14 + RPOOL + r13*2 - 2], ax
-        dec     r10
-6:      mov     [r14 + H_RP], r10
-        imul    eax, r15d, 96
-        lea     rdx, [r14 + ROUTES + rax]
-        shl     ecx, 4
-        add     rdx, rcx
-        mov     [rdx + R_OFF], r9d
-        sub     r10, r9
-        mov     [rdx + R_CNT], r10d
-        dec     r10
-        mov     [rdx + R_CONST], r10            # one step per junction between crossings
-        xor     eax, eax
+.Lts_cycle:
+        mov     eax, 6
         ret
-.Lrp_full:
+.Lts_full:
         mov     eax, 7
         ret
 
@@ -1406,27 +1689,22 @@ day12_free:
 
         .section .rodata
         .balign 32
-idx_up:     .long   7, 0, 1, 2, 3, 4, 5, 6      # lane i <- lane i-1
-idx_down:   .long   1, 2, 3, 4, 5, 6, 7, 0      # lane i <- lane i+1
-not_lane0:  .long   0, -1, -1, -1, -1, -1, -1, -1
 inf4:       .quad   INF, INF, INF, INF
-nib_lo:     .fill   32, 1, 0x0F
-nib_hi:     .fill   32, 1, 0xF0
-hi10:       .fill   32, 1, 0x10
-hi20:       .fill   32, 1, 0x20
-hi30:       .fill   32, 1, 0x30
-hi40:       .fill   32, 1, 0x40
-hi50:       .fill   32, 1, 0x50
-hi60:       .fill   32, 1, 0x60
-hi70:       .fill   32, 1, 0x70
-spread:     .byte   0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3
-bitsel:     .byte   1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128
 bytes01:    .fill   32, 1, 1
-bytes02:    .fill   32, 1, 2
-bytes04:    .fill   32, 1, 4
-bytes08:    .fill   32, 1, 8
-pair_a:     .byte   0, 0, 0, 1, 1, 2            # the six door pairs, a < b
-pair_b:     .byte   1, 2, 3, 2, 3, 3
+        .balign 64
+ilv_lo:     .byte   0, 32, 64, 96, 1, 33, 65, 97, 2, 34, 66, 98, 3, 35, 67, 99, 4, 36, 68, 100, 5, 37, 69, 101, 6, 38, 70, 102, 7, 39, 71, 103, 8, 40, 72, 104, 9, 41, 73, 105, 10, 42, 74, 106, 11, 43, 75, 107, 12, 44, 76, 108, 13, 45, 77, 109, 14, 46, 78, 110, 15, 47, 79, 111
+ilv_hi:     .byte   16, 48, 80, 112, 17, 49, 81, 113, 18, 50, 82, 114, 19, 51, 83, 115, 20, 52, 84, 116, 21, 53, 85, 117, 22, 54, 86, 118, 23, 55, 87, 119, 24, 56, 88, 120, 25, 57, 89, 121, 26, 58, 90, 122, 27, 59, 91, 123, 28, 60, 92, 124, 29, 61, 93, 125, 30, 62, 94, 126, 31, 63, 95, 127
+not_t:      .long   0xFEFEFEFE                  # every door bit but the entry door's
+not_b:      .long   0xFDFDFDFD
+not_l:      .long   0xFBFBFBFB
+not_r:      .long   0xF7F7F7F7
+        .balign 64
+cj_cell:    .long   0, 0, 0, 0,  1, 1, 1, 1,  2, 2, 2, 2,  3, 3, 3, 3
+cj_far:     .long   1, 0, -1, 6,  1, 0, -1, 6,  1, 0, -1, 6,  1, 0, -1, 6   # 4n is added below
+one32:      .long   1
+rowpos:     .byte   0, 32, 64, 4, 36, 68, 8, 40, 72, 12, 44, 76, 16, 48, 80, 20, 52, 84, 24, 56, 88, 28, 60, 92   # row r -> byte offset in the level-0 layout
+pair_off:   .byte   1*8, 4*8,  2*8, 8*8,  3*8, 12*8,  6*8, 9*8,  7*8, 13*8,  11*8, 14*8   # [a][b], [b][a]
+pair_index: .byte   0, 0, 1, 2,  0, 0, 3, 4,  0, 0, 0, 5,  0, 0, 0, 0   # [a*4 + b], a < b
 ch_dot:     .byte   '.'
 ch_hash:    .byte   '#'
 

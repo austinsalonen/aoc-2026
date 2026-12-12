@@ -5,3 +5,4 @@ python  = day07.py
 # both parts are coordinate pairs, reported as x*100000 + y
 answer1 = 1995911185
 answer2 = 1753713787
+requires = x86-64 with AVX-512 F/BW/VL, FMA, BMI1, BMI2

@@ -5,3 +5,4 @@ python  = day06.py
 answer1 = 1072
 # part 2 is a coordinate pair, reported as x*100 + y: 31,38
 answer2 = 3138
+requires = x86-64 with AVX2, AVX-512 F/BW/VL/VBMI/VBMI2, BMI1, BMI2

@@ -1,4 +1,4 @@
-# Day 12 -- AVX2 assembly solution, no libc.
+# Day 12 -- AVX-512 (Zen 4) assembly solution, no libc.
 #   make        builds libday12.so (for ../harness) and ./day12 (standalone driver)
 #   make test   runs the example and compares the driver with day12.py on both inputs
 CC    = gcc

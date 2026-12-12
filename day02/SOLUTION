@@ -4,3 +4,4 @@ shared  = libday02.so
 python  = day02.py
 answer1 = 3384
 answer2 = 5587
+requires = x86-64 with AVX2, AVX-512 F/BW/VL/VBMI

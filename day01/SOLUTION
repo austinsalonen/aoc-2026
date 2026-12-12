@@ -4,3 +4,4 @@ shared  = libday01.so
 python  = day01.py
 answer1 = 129518750
 answer2 = 284756420
+requires = x86-64 with AVX2, AVX-512 F/BW/VL/VNNI, BMI1, BMI2

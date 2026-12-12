@@ -31,8 +31,13 @@
 #                                     lower bounds, and out-of-band cells give no bound.
 #                                     h adds min(distance to attach point) of the pair.
 #   Both tables stop at the layer that reaches the start; unreached states then count as
-#   one layer more (still a lower bound).  With many small chambers only the MAXPAIRS
-#   pairs whose paths have the longest common supersequence get a table.  Everything but
+#   one layer more (still a lower bound), written into the table once it is built so a
+#   lookup is a plain load.  With many small chambers only the MAXPAIRS pairs whose paths
+#   have the longest common supersequence get a table.  heur_setup picks the evaluator:
+#   small chambers gather eight pair lookups per vpgatherdd (chambers in no pair read
+#   their own distance in a "self" lane); 2 or 3 large chambers have register-only
+#   versions.  The code is instruction bound (IPC above 3, almost no mispredictions), so
+#   every hot loop is written for instruction count.  Everything but
 #   the band fallback is consistent, so f rarely decreases; a decrease just resets the
 #   bucket cursor and states are reopened when a better g appears.
 #
@@ -57,6 +62,8 @@
         .set    H_STRIDE,   72              # W + 1
         .set    H_W,        80
         .set    H_H,        84
+        .set    H_HFN,      88              # heuristic for this maze (heur_setup)
+        .set    H_NGRP,     96              # gather groups of the exact-mode heuristic
         .set    H_IDENT,    0x100           # 2048 u16: 0,1,2,...   (pos array of exact mode)
         .set    H_ZERO,     0x1100          # 2048 u16 zero         (off array of exact mode)
         .set    H_LUTOFF,   0x2100          # 256 x 8 dwords: offsets of the set bits of a mask, stride 512
@@ -68,18 +75,31 @@
         .set    P_TAB,      0               # table pointer
         .set    P_STRIDE,   8               # word: exact stride (reused as the selection score)
         .set    P_SHIFT,    8               # byte: log2(stride) of a merged table
+        .set    P_SH1,      9               # byte: log2(stride) + 1 (row shift in bytes)
         .set    P_I,        10
         .set    P_J,        11
         .set    P_KMAX,     12
-        .set    MAXPAIRS,   24              # exact mode keeps the most constraining pairs
+        .set    MAXPAIRS,   16              # exact mode keeps the most constraining pairs
         .set    H_HEAD,     0x5000          # 4096 dwords bucket heads
         .set    H_DBG,      0x9000          # PROFILE: 16 qwords of cycle counts, [0x9080] last tsc
+        .set    H_GV,       0x9100          # exact-mode gather heuristic: up to 5 groups of 8 lanes
+        .set    GV_IDXI,    0               #   8 dwords: source dword of chamber i (0 lo, 1 s>>16, 2 hi)
+        .set    GV_SHI,     32              #   8 dwords: shift of chamber i in that dword
+        .set    GV_IDXJ,    64
+        .set    GV_SHJ,     96
+        .set    GV_BASE,    128             #   8 dwords: table offset from the pool (may be negative)
+        .set    GV_SLI,     160             #   8 dwords: row shift of cell i (5 for a pair, 1 for a self lane)
+        .set    GV_MSKJ,    192             #   8 dwords: mask of cell j (0 for a self lane)
+        .set    GV_SIZE,    224
+        .set    H_GVMASK,   0x9FE0          # 8 dwords: cell mask (room for 17 groups above)
         .set    H_CID,      0x10000         # 128 x 256 bytes chamber id per cell (0xff none)
         .set    H_CIDX,     0x18000         # 128 x 256 u16 cell index within chamber
         .set    H_Q,        0x28000         # 2048 u16 BFS queue (+ slack: pushes are unconditional)
         .set    H_PAR,      0x29100         # 2048 u16 parent
         .set    H_PD,       0x2A100         # 2048 bytes letter to parent
         .set    H_TMP,      0x2B100         # 2048 u16 scratch
+        .set    H_PAR0,     0x2C100         # 2048 u16 (+ slack): parent in the flood's BFS from the start
+        .set    H_PD0,      0x2D200         # 2048 bytes (+ slack): letter from a cell to that parent
         .set    H_CH,       0x30000         # 16 chamber records of CH_SIZE
         .set    H_M8,       0xD0000         # 512 x 512 bytes neighbour masks
         .set    H_HTAB,     0x110000        # 65536 x 16: state qword, gen<<16 | g dword, pad
@@ -111,13 +131,12 @@
         .set    C_TRANS,    0x100           # 2048 x 4 u16: letter -> cell (self if blocked)
         .set    C_CELLPOS,  0x4100          # 2048 u16: x*256+y
         .set    C_DIST,     0x5100          # 2048 u16: distance to shelter
-        .set    C_POS,      0x6100          # 2048 u16: attach position on the path
-        .set    C_OFF,      0x7100          # 2048 u16: distance to the attach point
+        .set    C_POS,      0x6100          # 2048 dwords (pos | off << 16): attach position on the path
+        .set    C_OFF,      0x6102          #   and distance to the attach point, interleaved
         .set    C_PATH,     0x8100          # 512 u16 cells of the path
         .set    C_SIGMA,    0x8500          # 512 bytes letters of the path
         .set    C_PMT,      0x8700          # 4 x 512 bytes: pred mask per letter, per position
-        .set    C_SHUF,     0x8F00          # 4 x 32 bytes: vpshufb index per letter (exact)
-        .set    C_SEL,      0x9000          # 4 x 32 bytes: high-half select per letter
+        .set    C_SHUF,     0x8F00          # 4 x 32 bytes: vpermb index per letter (exact)
         .set    C_LMASK,    0x9100          # 4 qwords: bit p set iff sigma[p] == letter (exact mode)
 
         .set    MAXCELL,    2048
@@ -503,6 +522,7 @@ day10_solve:
         call    pathinfo                        # rbx = record; needs the flood's BFS data
         test    eax, eax
         jnz     .Lerr_code
+        TICK    13                              # flood: pathinfo
         mov     r9, [rbp + L_T0]
         mov     r12, [rbp + L_T1]
         mov     rbx, [rbp + L_T2]
@@ -765,6 +785,7 @@ day10_solve:
         jmp     .Lpt
 .Lpairs_done:
         mov     r13, [r15 + H_STRIDE]
+        call    heur_setup
 
         TICK    5                               # tables
 # ---- A*
@@ -807,90 +828,80 @@ day10_solve:
 
 # ---------------------------------------------------------------- flood
 # flood(rdi = record, esi = x*256+y of the robot, edx = id) -> eax error code
-# Builds the chamber: cells in BFS order, trans table, bbox, tree flag, goal, and the
-# distance of every cell to the shelter (with parents and letters toward it for
-# pathinfo).  Branch-free inner loop (cmov on wall/new); walls are pre-marked in H_CID.
+# Builds the chamber: cells in BFS order from the start (so the queue is just 0, 1, 2, ...),
+# trans table, bbox, tree flag, goal, and each cell's BFS parent and the letter back to it.
+# Then the distance of every cell to the shelter: for a tree straight from those parents
+# (tree_info, which also does pathinfo's path and attach work), otherwise by a second BFS
+# from the shelter whose parents and letters pathinfo uses.  Branch-free inner loop
+# (cmov on wall/new, sbb counts); walls are pre-marked in H_CID.
         .macro  FLOOD_DIR cposoff, d
         lea     r8d, [rbp + \cposoff]           # neighbour position
         movzx   r10d, byte ptr [r15 + H_CID + r8]       # 0xFF unvisited, 0xFE wall, else id
-        cmp     r10d, 0xFE
-        sete    al                              # al = wall
-        cmp     r10d, 0xFF
-        sete    r11b                            # r11b = new cell
         movzx   esi, word ptr [r15 + H_CIDX + r8*2]
-        test    r11b, r11b
-        cmovnz  esi, ecx                        # idx = new ? ncell : existing
+        cmp     r10d, 0xFF
+        cmove   esi, ecx                        # idx = new ? ncell : existing
         mov     word ptr [r15 + H_CIDX + r8*2], si
-        test    al, al
-        cmovz   r10d, r12d                      # wall keeps its mark, else this id
+        mov     word ptr [rbx + C_CELLPOS + rcx*2], r8w     # (kept only when new)
+        mov     word ptr [r15 + H_PAR0 + rcx*2], di
+        mov     byte ptr [r15 + H_PD0 + rcx], \d ^ 1
+        sbb     ecx, -1                         # CF clear only for 0xFF: ncell += new
+        cmp     r10d, 0xFE
+        cmove   esi, edi                        # trans = wall ? self : idx
+        cmovne  r10d, r12d                      # wall keeps its mark, else this id
         mov     byte ptr [r15 + H_CID + r8], r10b
-        mov     word ptr [rbx + C_CELLPOS + rcx*2], r8w
-        mov     word ptr [r15 + H_Q + rdx*2], si
-        movzx   r11d, r11b
-        add     ecx, r11d
-        add     edx, r11d
-        mov     r10d, edi
-        test    al, al
-        cmovz   r10d, esi                       # trans = wall ? self : idx
-        mov     word ptr [rbx + C_TRANS + rdi*8 + \d*2], r10w
-        movzx   eax, al
-        xor     eax, 1
-        add     dword ptr [rbx + C_EDGES], eax
+        mov     word ptr [rbx + C_TRANS + rdi*8 + \d*2], si
+        sbb     r11d, -1                        # counts wall or new
         .endm
 
 flood:
         push    rbp
         mov     rbx, rdi
         mov     r12d, edx
-        mov     ecx, 1                          # ncell
         mov     word ptr [rbx + C_CELLPOS], si
         mov     byte ptr [r15 + H_CID + rsi], dl
         mov     word ptr [r15 + H_CIDX + rsi*2], 0
-        mov     word ptr [r15 + H_Q], 0
+        mov     word ptr [r15 + H_PAR0], 0
         mov     dword ptr [rbx + C_START], 0
-        mov     dword ptr [rbx + C_GOAL], -1
-        mov     dword ptr [rbx + C_EDGES], 0
-        mov     edx, 1                          # qt
-        xor     eax, eax
-        mov     [rsp - 8], eax                  # qh (below the pushed rbp; red zone is ours)
+        mov     ecx, 1                          # ncell
+        xor     edi, edi                        # s
+        mov     edx, -1                         # goal
+        xor     r11d, r11d                      # walls + new cells
 .Lfl_loop:
-        mov     eax, [rsp - 8]
-        cmp     eax, edx
+        cmp     edi, ecx
         jae     .Lfl_done
-        movzx   edi, word ptr [r15 + H_Q + rax*2]   # s
-        inc     eax
-        mov     [rsp - 8], eax
         movzx   ebp, word ptr [rbx + C_CELLPOS + rdi*2]  # pos
         mov     eax, ebp
         shr     eax, 8
         imul    rax, r13
-        mov     r9d, ebp
-        and     r9d, 255
+        movzx   r9d, bpl
         add     r9, rax
-        add     r9, r14                         # cell text address
-        mov     eax, [rbx + C_GOAL]
-        cmp     byte ptr [r9], 'S'
-        cmove   eax, edi
-        mov     [rbx + C_GOAL], eax
+        cmp     byte ptr [r14 + r9], 'S'
+        cmove   edx, edi
         FLOOD_DIR 1, 0
         FLOOD_DIR -1, 1
         FLOOD_DIR 256, 2
         FLOOD_DIR -256, 3
+        inc     edi
         cmp     ecx, MAXCELL
         ja      .Lfl_err2
         jmp     .Lfl_loop
 .Lfl_done:
         pop     rbp
+        TICK    11                              # flood: chamber BFS
         mov     [rbx + C_NCELL], ecx
-        cmp     dword ptr [rbx + C_GOAL], -1
+        mov     [rbx + C_GOAL], edx
+        cmp     edx, -1
         je      .Lfl_err2b
-        # tree: edges == 2*(ncell-1)
-        lea     eax, [rcx - 1]
-        add     eax, eax
-        xor     edx, edx
-        cmp     eax, [rbx + C_EDGES]
-        sete    dl
-        mov     [rbx + C_TREE], edx
+        # tree: edges (= 4*ncell - walls, walls = r11 - (ncell-1)) == 2*(ncell-1)
+        lea     eax, [rcx*4 + rcx - 1]
+        sub     eax, r11d
+        mov     [rbx + C_EDGES], eax
+        lea     edx, [rcx - 1]
+        add     edx, edx
+        xor     esi, esi
+        cmp     eax, edx
+        sete    sil
+        mov     [rbx + C_TREE], esi
         # bbox origin
         mov     eax, 0xFFFF                     # min x
         mov     edx, 0xFFFF                     # min y
@@ -908,6 +919,8 @@ flood:
         jb      1b
         mov     [rbx + C_X0], eax
         mov     [rbx + C_Y0], edx
+        cmp     dword ptr [rbx + C_TREE], 0
+        jne     tree_info
         # distances to the shelter
         lea     rdi, [rbx + C_DIST]
         mov     eax, INF16
@@ -950,6 +963,7 @@ flood:
         .endr
         jmp     .Lsd_loop
 .Lsd_done:
+        TICK    12                              # flood: bbox + distance BFS
         xor     eax, eax
         ret
 .Lfl_err2:
@@ -958,11 +972,71 @@ flood:
         mov     eax, 2
         ret
 
+# ---------------------------------------------------------------- tree_info
+# Tail of flood for a tree (rbx = record, rcx = ncell): the start->shelter path is the
+# shelter's chain of BFS parents; a cell off the path attaches where its parent does, one
+# step further (parents come first in BFS order); dist = off + (plen-1 - pos).
+tree_info:
+        mov     esi, [rbx + C_GOAL]
+        mov     edi, esi
+        mov     edx, 1                          # plen
+1:      test    edi, edi
+        jz      2f
+        movzx   edi, word ptr [r15 + H_PAR0 + rdi*2]
+        inc     edx
+        jmp     1b
+2:      cmp     edx, MAXPATH
+        ja      .Lti_err
+        mov     [rbx + C_PLEN], edx
+        mov     r9d, edx                        # plen
+        lea     rdi, [rbx + C_POS]
+        mov     eax, INF16                      # pos INF, off 0
+        rep stosd
+        lea     ecx, [r9 - 1]                   # p
+        mov     byte ptr [rbx + C_SIGMA + rcx], 0
+3:      mov     word ptr [rbx + C_PATH + rcx*2], si
+        mov     dword ptr [rbx + C_POS + rsi*4], ecx
+        test    ecx, ecx
+        jz      4f
+        movzx   eax, byte ptr [r15 + H_PD0 + rsi]
+        xor     eax, 1                          # parent -> cell
+        mov     byte ptr [rbx + C_SIGMA + rcx - 1], al
+        movzx   esi, word ptr [r15 + H_PAR0 + rsi*2]
+        dec     ecx
+        jmp     3b
+4:      mov     ecx, [rbx + C_NCELL]
+        dec     r9d                             # plen-1
+        xor     edx, edx
+5:      mov     eax, [rbx + C_POS + rdx*4]
+        movzx   esi, word ptr [r15 + H_PAR0 + rdx*2]
+        mov     edi, [rbx + C_POS + rsi*4]
+        add     edi, 0x10000                    # parent's attach point, one step further
+        cmp     ax, INF16
+        cmove   eax, edi
+        mov     [rbx + C_POS + rdx*4], eax
+        mov     edi, eax
+        shr     edi, 16
+        add     edi, r9d
+        movzx   eax, ax
+        sub     edi, eax                        # off + plen-1 - pos
+        mov     word ptr [rbx + C_DIST + rdx*2], di
+        inc     edx
+        cmp     edx, ecx
+        jb      5b
+        TICK    12                              # flood: distances
+        xor     eax, eax
+        ret
+.Lti_err:
+        mov     eax, 2
+        ret
+
 # ---------------------------------------------------------------- pathinfo
 # pathinfo(rbx = record) -> eax.  Start->shelter path, attach position/offset of every
 # cell, and the per-letter predecessor masks of the collapsed automaton.  Called right
 # after flood, while its BFS order, parents and letters are still in H_Q, H_PAR, H_PD.
 pathinfo:
+        cmp     dword ptr [rbx + C_TREE], 0
+        jne     .Lpi_pmt                        # tree_info did path, pos and off
         # The flood left, for this chamber, the BFS order from the shelter in H_Q, each
         # cell's parent toward the shelter in H_PAR and the letter toward it in H_PD.
         # path: walk from the start to the shelter
@@ -984,13 +1058,13 @@ pathinfo:
         push    rcx
         mov     ecx, [rbx + C_NCELL]
         lea     rdi, [rbx + C_POS]
-        mov     eax, INF16
-        rep stosw
+        mov     eax, INF16                      # pos INF, off 0
+        rep stosd
         pop     rcx
         xor     edx, edx
 3:      movzx   esi, word ptr [rbx + C_PATH + rdx*2]
-        mov     word ptr [rbx + C_POS + rsi*2], dx
-        mov     word ptr [rbx + C_OFF + rsi*2], 0
+        mov     word ptr [rbx + C_POS + rsi*4], dx
+        mov     word ptr [rbx + C_OFF + rsi*4], 0
         inc     edx
         cmp     edx, ecx
         jb      3b
@@ -998,20 +1072,21 @@ pathinfo:
         xor     edx, edx
 4:      movzx   edi, word ptr [r15 + H_Q + rdx*2]       # c
         movzx   esi, word ptr [r15 + H_PAR + rdi*2]     # parent (already done)
-        movzx   eax, word ptr [rbx + C_POS + rdi*2]
-        movzx   r8d, word ptr [rbx + C_POS + rsi*2]
-        movzx   r9d, word ptr [rbx + C_OFF + rsi*2]
+        movzx   eax, word ptr [rbx + C_POS + rdi*4]
+        movzx   r8d, word ptr [rbx + C_POS + rsi*4]
+        movzx   r9d, word ptr [rbx + C_OFF + rsi*4]
         inc     r9d
         xor     r10d, r10d
         cmp     eax, INF16
         cmove   eax, r8d                        # off the path: attach where the parent does
         cmove   r10d, r9d
-        mov     word ptr [rbx + C_POS + rdi*2], ax
-        mov     word ptr [rbx + C_OFF + rdi*2], r10w
+        mov     word ptr [rbx + C_POS + rdi*4], ax
+        mov     word ptr [rbx + C_OFF + rdi*4], r10w
         inc     edx
         cmp     edx, ecx
         jb      4b
         # predecessor masks of the collapsed automaton, transposed per letter
+.Lpi_pmt:
         mov     ecx, [rbx + C_PLEN]
         xor     edx, edx                        # p
 .Lpm_loop:
@@ -1021,7 +1096,7 @@ pathinfo:
         movzx   esi, word ptr [rbx + C_TRANS + rdi*8 + \d*2]
         cmp     esi, edi
         setne   al
-        movzx   r9d, word ptr [rbx + C_POS + rsi*2]
+        movzx   r9d, word ptr [rbx + C_POS + rsi*4]
         cmp     r9d, edx
         sete    r9b
         and     al, r9b
@@ -1058,23 +1133,17 @@ pathinfo:
         ret
 
 # ---------------------------------------------------------------- shufsel
-# shufsel(rbx = record): per letter the vpshufb index (source column & 15, 0x80 for
-# padding columns) and the high-half select byte (0x80 if the source column is >= 16).
+# shufsel(rbx = record): per letter the vpermb index of every column: the column the
+# letter leads to (a padding column reads itself, which stays unreached).
 shufsel:
         mov     ecx, [rbx + C_NCELL]
         .irp    d, 0, 1, 2, 3
         xor     edx, edx
-1:      mov     eax, 0x80                        # padding
-        xor     esi, esi
+1:      mov     eax, edx                        # padding
         cmp     edx, ecx
         jae     2f
         movzx   eax, word ptr [rbx + C_TRANS + rdx*8 + \d*2]
-        mov     esi, eax
-        and     eax, 15
-        shr     esi, 4
-        shl     esi, 7                          # 0x80 if source >= 16
 2:      mov     byte ptr [rbx + C_SHUF + \d*32 + rdx], al
-        mov     byte ptr [rbx + C_SEL + \d*32 + rdx], sil
         inc     edx
         cmp     edx, 32
         jb      1b
@@ -1085,18 +1154,13 @@ shufsel:
 # sweep_table(rdi = A (rows, <= 32 cells), rsi = B (columns), rdx = pair) -> eax
 # Exact joint distance table D[a][b] (u8, stride 32) by layered sweeps: layer k marks
 # every unreached state whose successor under some letter has value k.  The successor
-# row of row a under letter d is row trans_A[a][d]; within it the columns are gathered by
-# the vpshufb control of B (two 16-byte halves selected by vpblendvb).
+# row of row a under letter d is row trans_A[a][d]; within it the columns are permuted
+# by one AVX-512 VBMI vpermb with B's column map (AVX2 needed two vpermq, two vpshufb and
+# a blend for a 32-byte cross-lane byte permute).
         .macro  SW_LETTER d, shuf
         movzx   eax, word ptr [rbx + C_TRANS + r8*8 + \d*2]
         shl     eax, 5
-        vmovdqu ymm7, [rdi + rax]               # successor row
-        vpermq  ymm8, ymm7, 0x44
-        vpermq  ymm9, ymm7, 0xEE
-        vpshufb ymm8, ymm8, \shuf
-        vpshufb ymm9, ymm9, \shuf
-        vmovdqu ymm0, [r12 + C_SEL + \d*32]
-        vpblendvb ymm8, ymm8, ymm9, ymm0
+        vpermb  ymm8, \shuf, [rdi + rax]        # successor row, columns permuted
         vpcmpeqb ymm8, ymm8, ymm1
         vpor    ymm6, ymm6, ymm8
         .endm
@@ -1168,7 +1232,20 @@ sweep_table:
         mov     ecx, 0xFFFE                     # complete: unreached states are unreachable
 .Lsw_found:
         mov     [r13 + 12], ecx                 # kmax
-        xor     eax, eax
+        # unreached -> kmax+1 in place, so lookups need no test (a complete table keeps
+        # 0xFF for the unreachable states: still a valid bound)
+        cmp     ecx, 0xFFFE
+        je      1f
+        lea     eax, [rcx + 1]
+        vmovd   xmm1, eax
+        vpbroadcastb ymm1, xmm1
+        .irp    r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        vmovdqu ymm0, [rdi + \r*32]
+        vpcmpeqb ymm2, ymm0, ymm15
+        vpblendvb ymm0, ymm0, ymm1, ymm2
+        vmovdqu [rdi + \r*32], ymm0
+        .endr
+1:      xor     eax, eax
 .Lsw_ret:
         pop     rbx
         pop     r13
@@ -1257,26 +1334,25 @@ merged_table:
         xor     r8d, r8d                        # p1
 .Lm8_row:
         movzx   eax, byte ptr [rbx + C_PMT + r8]
-        vpbroadcastq ymm0, qword ptr [r15 + H_LUT8 + rax*8]
+        vpbroadcastq zmm0, qword ptr [r15 + H_LUT8 + rax*8]
         movzx   eax, byte ptr [rbx + C_PMT + 512 + r8]
-        vpbroadcastq ymm1, qword ptr [r15 + H_LUT8 + rax*8]
+        vpbroadcastq zmm1, qword ptr [r15 + H_LUT8 + rax*8]
         movzx   eax, byte ptr [rbx + C_PMT + 1024 + r8]
-        vpbroadcastq ymm2, qword ptr [r15 + H_LUT8 + rax*8]
+        vpbroadcastq zmm2, qword ptr [r15 + H_LUT8 + rax*8]
         movzx   eax, byte ptr [rbx + C_PMT + 1536 + r8]
-        vpbroadcastq ymm3, qword ptr [r15 + H_LUT8 + rax*8]
+        vpbroadcastq zmm3, qword ptr [r15 + H_LUT8 + rax*8]
         mov     r9d, [rbp + M_LOG]
         shlx    r9, r8, r9
         lea     r9, [r15 + H_M8 + r9]           # M8 row
-        xor     r10d, r10d                      # b
-1:      vpshufb ymm4, ymm0, [r12 + C_PMT + r10]
-        vpshufb ymm5, ymm1, [r12 + C_PMT + 512 + r10]
-        vpor    ymm4, ymm4, ymm5
-        vpshufb ymm5, ymm2, [r12 + C_PMT + 1024 + r10]
-        vpor    ymm4, ymm4, ymm5
-        vpshufb ymm5, ymm3, [r12 + C_PMT + 1536 + r10]
-        vpor    ymm4, ymm4, ymm5
-        vmovdqu [r9 + r10], ymm4
-        add     r10d, 32
+        xor     r10d, r10d                      # b, 64 columns per round (stride >= 64)
+1:      vpshufb zmm4, zmm0, [r12 + C_PMT + r10]
+        vpshufb zmm5, zmm1, [r12 + C_PMT + 512 + r10]
+        vpshufb zmm6, zmm2, [r12 + C_PMT + 1024 + r10]
+        vpternlogd zmm4, zmm5, zmm6, 0xFE       # a | b | c
+        vpshufb zmm5, zmm3, [r12 + C_PMT + 1536 + r10]
+        vpord   zmm4, zmm4, zmm5
+        vmovdqu64 [r9 + r10], zmm4
+        add     r10d, 64
         cmp     r10d, edx
         jb      1b
         inc     r8d
@@ -1297,10 +1373,10 @@ merged_table:
 1:      lea     r8d, [rsi*4]                    # eax = max, esi = min
         cmp     eax, r8d
         ja      .Lband_set                      # too elongated for a diagonal band
-        add     eax, eax
+        imul    eax, eax, 3
         xor     edx, edx
-        mov     r8d, 5
-        div     r8d                             # W = 2*max/5
+        mov     r8d, 8
+        div     r8d                             # W = 3*max/8
         mov     r8d, [rbp + M_N1]
         dec     r8d                             # q = n1-1
         imul    eax, r8d
@@ -1515,15 +1591,13 @@ merged_table:
         xor     edx, edx                        # nc
         xor     esi, esi                        # i
 1:      mov     eax, [r9 + rsi*4]               # s
+        vpbroadcastd ymm0, [r9 + rsi*4]
         movzx   ebx, byte ptr [r15 + H_M8 + rax]
-        vmovd   xmm0, eax
-        vpbroadcastd ymm0, xmm0
+        popcnt  r12d, ebx
         shl     ebx, 5
         vpaddd  ymm0, ymm0, [r13 + rbx]
         vmovdqu [r11 + rdx*4], ymm0
-        shr     ebx, 5
-        movzx   ebx, byte ptr [r15 + H_CNT8 + rbx]
-        add     edx, ebx
+        add     edx, r12d
         inc     esi
         cmp     esi, r8d
         jb      1b
@@ -1531,23 +1605,35 @@ merged_table:
 #ifdef PROFILE
         add     [r15 + H_DBG + 0x90], rdx       # candidates
 #endif
-        # phase 2: keep the unreached (cmov, no branches on data)
+        # phase 2: keep the unreached (cmov, no branches on data), four candidates per
+        # round; the list is padded with the goal, whose value 0 is rewritten unchanged
+        # and never counted.  CF of the compare is clear only for INF: sbb -1 counts it.
         xor     r8d, r8d                        # nn
-        xor     esi, esi
         test    edx, edx
         jz      3f
-2:      mov     eax, [r11 + rsi*4]              # c
+        mov     eax, [rbp + M_GOAL]
+        mov     [r11 + rdx*4], eax
+        mov     [r11 + rdx*4 + 4], eax
+        mov     [r11 + rdx*4 + 8], eax
+        add     edx, 3
+        and     edx, -4
+        lea     r12, [r11 + rdx*4]              # end
+        neg     rdx
+        .macro  MT_KEEP o
+        mov     eax, [r12 + rdx*4 + \o]          # c
         movzx   ebx, word ptr [rdi + rax*2]
         cmp     ebx, INF16
-        sete    r12b
-        cmovz   ebx, ecx
+        cmovae  ebx, ecx
         mov     word ptr [rdi + rax*2], bx
         mov     [r10 + r8*4], eax
-        movzx   r12d, r12b
-        add     r8d, r12d
-        inc     esi
-        cmp     esi, edx
-        jb      2b
+        sbb     r8d, -1
+        .endm
+2:      MT_KEEP 0
+        MT_KEEP 4
+        MT_KEEP 8
+        MT_KEEP 12
+        add     rdx, 4
+        jnz     2b
 3:      TICK    10                              # merged: phase 2
 #ifdef PROFILE
         add     [r15 + H_DBG + 0x98], r8        # new states
@@ -1567,6 +1653,29 @@ merged_table:
 .Lmt_found:
         mov     rax, [rbp + M_PAIR]
         mov     [rax + P_KMAX], ecx
+        mov     edx, [rbp + M_LOG]
+        inc     edx
+        mov     [rax + P_SH1], dl
+        # in place: INF -> kmax+1, out of band (0xFFFE) -> 0, so lookups need no tests
+        lea     eax, [rcx + 1]
+        vmovd   xmm1, eax
+        vpbroadcastw ymm1, xmm1
+        vpcmpeqw ymm2, ymm2, ymm2               # INF
+        vpaddw  ymm3, ymm2, ymm2                # 0xFFFE
+        mov     rdi, [rbp + M_D]
+        mov     eax, [rbp + M_N1]
+        mov     edx, [rbp + M_LOG]
+        shlx    eax, eax, edx
+        lea     rsi, [rdi + rax*2]              # end
+1:      vmovdqu ymm0, [rdi]
+        vpcmpeqw ymm4, ymm0, ymm2
+        vpcmpeqw ymm5, ymm0, ymm3
+        vpblendvb ymm0, ymm0, ymm1, ymm4
+        vpandn  ymm0, ymm5, ymm0
+        vmovdqu [rdi], ymm0
+        add     rdi, 32
+        cmp     rdi, rsi
+        jb      1b
         xor     eax, eax
 .Lmt_ret:
         mov     rsp, rbp
@@ -1631,6 +1740,8 @@ merged_table:
 # ---------------------------------------------------------------- heur
 # heur(rdi = packed state) -> eax = h, >= 0xFFFF means the state cannot reach the goal.
 # Clobbers rax, rcx, rdx, rsi, rdi, r8-r11; uses solve's frame (rbp) for pos/off.
+# The generic version; heur_setup picks a faster one when the maze allows it.  The table
+# builders leave final values in place (unreached = kmax+1, out of band = 0).
 heur:
         mov     r8d, [r15 + H_BITS]
         mov     r9, [r15 + H_BMASK]
@@ -1663,10 +1774,6 @@ heur:
         add     esi, [rbp + L_POS + rdx*4]
         mov     rdi, [r10 + P_TAB]
         movzx   eax, byte ptr [rdi + rsi]
-        mov     r8d, [r10 + P_KMAX]
-        inc     r8d                             # kmax+1
-        cmp     eax, 0xFF
-        cmove   eax, r8d
         cmp     eax, r11d
         cmova   r11d, eax
         add     r10, 16
@@ -1678,9 +1785,9 @@ heur:
         mov     rsi, [r15 + H_CP + rcx*8]
         shrx    rax, rdi, rdx
         and     rax, r9                         # cell
-        movzx   r10d, word ptr [rsi + C_POS + rax*2]
+        movzx   r10d, word ptr [rsi + C_POS + rax*4]
         mov     [rbp + L_POS + rcx*4], r10d
-        movzx   r10d, word ptr [rsi + C_OFF + rax*2]
+        movzx   r10d, word ptr [rsi + C_OFF + rax*4]
         mov     [rbp + L_OFF + rcx*4], r10d
         movzx   eax, word ptr [rsi + C_DIST + rax*2]
         cmp     eax, r11d
@@ -1697,20 +1804,12 @@ heur:
         movzx   eax, byte ptr [r10 + P_I]
         movzx   edx, byte ptr [r10 + P_J]
         mov     esi, [rbp + L_POS + rax*4]
-        movzx   edi, byte ptr [r10 + P_SHIFT]
-        inc     edi
+        movzx   edi, byte ptr [r10 + P_SH1]
         shlx    esi, esi, edi                   # pos_i * stride * 2 bytes
         mov     edi, [rbp + L_POS + rdx*4]
         lea     rsi, [rsi + rdi*2]
         mov     rdi, [r10 + P_TAB]
-        movzx   esi, word ptr [rdi + rsi]
-        mov     r8d, [r10 + P_KMAX]
-        inc     r8d
-        cmp     esi, INF16
-        cmove   esi, r8d
-        xor     r8d, r8d
-        cmp     esi, 0xFFFE
-        cmove   esi, r8d                        # out of band: no bound
+        movzx   esi, word ptr [rdi + rsi]       # (out of band reads 0: no bound)
         mov     r8d, [rbp + L_OFF + rax*4]
         mov     r9d, [rbp + L_OFF + rdx*4]
         cmp     r9d, r8d
@@ -1721,6 +1820,248 @@ heur:
         add     r10, 16
         cmp     r10, rcx
         jb      .Lh_m_p
+        mov     eax, r11d
+        ret
+
+# ---------------------------------------------------------------- heur_setup
+# heur_setup(): H_HFN = the heuristic for this maze.
+#   exact mode -> heur_xg: one gather lane per pair, plus a "self" lane reading the own
+#     distance (u16 array) of every chamber that is in no pair; merged mode with 2 or 3
+#     chambers -> heur_m2 / heur_m3; otherwise the generic heur.
+heur_setup:
+        lea     rax, [rip + heur]
+        mov     [r15 + H_HFN], rax
+        mov     ecx, [r15 + H_NCH]
+        cmp     dword ptr [r15 + H_MODE], 0
+        jne     .Lhs_merged
+        mov     r8d, [r15 + H_BITS]
+        xor     r9d, r9d                        # lane
+        xor     r11d, r11d                      # covered chambers
+        # pair lanes
+        xor     r10d, r10d
+1:      cmp     r10d, [r15 + H_NPAIRS]
+        jae     2f
+        push    r10
+        shl     r10d, 4
+        lea     r10, [r15 + H_PAIRS + r10]
+        movzx   eax, byte ptr [r10 + P_I]
+        movzx   ecx, byte ptr [r10 + P_J]
+        bts     r11d, eax
+        bts     r11d, ecx
+        mov     rdx, [r10 + P_TAB]
+        sub     rdx, r15
+        sub     rdx, H_POOL
+        mov     esi, 5
+        mov     edi, [r15 + H_BMASK]
+        call    .Lhs_lane
+        pop     r10
+        inc     r10d
+        jmp     1b
+        # self lanes for the chambers in no pair: base = C_DIST of the chamber, cell * 2
+2:      xor     r10d, r10d
+3:      cmp     r10d, [r15 + H_NCH]
+        jae     4f
+        bt      r11d, r10d
+        jc      31f
+        mov     eax, r10d
+        mov     ecx, r10d
+        mov     rdx, [r15 + H_CP + r10*8]
+        add     rdx, C_DIST
+        sub     rdx, r15
+        sub     rdx, H_POOL
+        mov     esi, 1
+        xor     edi, edi
+        call    .Lhs_lane
+31:     inc     r10d
+        jmp     3b
+        # pad to a whole group with copies of lane 0
+4:      test    r9d, 7
+        jz      5f
+        mov     eax, r9d
+        and     eax, 7
+        lea     rdx, [r15 + H_GV + rax*4]
+        mov     eax, r9d
+        shr     eax, 3
+        imul    eax, eax, GV_SIZE
+        add     rdx, rax                        # lane slot
+        .irp    f, GV_IDXI, GV_SHI, GV_IDXJ, GV_SHJ, GV_BASE, GV_SLI, GV_MSKJ
+        mov     eax, [r15 + H_GV + \f]
+        mov     [rdx + \f], eax
+        .endr
+        inc     r9d
+        jmp     4b
+5:      shr     r9d, 3
+        mov     [r15 + H_NGRP], r9d
+        vpbroadcastd ymm0, [r15 + H_BMASK]
+        vmovdqu [r15 + H_GVMASK], ymm0
+        lea     rax, [rip + heur_xg]
+        mov     [r15 + H_HFN], rax
+        ret
+.Lhs_merged:
+        lea     rax, [rip + heur_m2]
+        cmp     ecx, 2
+        je      6f
+        lea     rax, [rip + heur_m3]
+        cmp     ecx, 3
+        jne     7f
+6:      mov     [r15 + H_HFN], rax
+7:      ret
+# lane r9d (then incremented): chambers eax (row side) and ecx, base edx, row shift esi,
+# column mask edi; r8d = bits per chamber.  Clobbers rax, rcx, rdx, rsi, rdi.
+.Lhs_lane:
+        push    rbx
+        push    rdx
+        mov     ebx, r9d
+        and     ebx, 7
+        mov     edx, r9d
+        shr     edx, 3
+        imul    edx, edx, GV_SIZE
+        lea     rbx, [rdx + rbx*4]
+        lea     rbx, [r15 + H_GV + rbx]         # lane slot
+        pop     rdx
+        mov     [rbx + GV_BASE], edx
+        mov     [rbx + GV_SLI], esi
+        mov     [rbx + GV_MSKJ], edi
+        push    rcx
+        call    .Lhs_field
+        mov     [rbx + GV_IDXI], eax
+        mov     [rbx + GV_SHI], edx
+        pop     rax
+        call    .Lhs_field
+        mov     [rbx + GV_IDXJ], eax
+        mov     [rbx + GV_SHJ], edx
+        inc     r9d
+        pop     rbx
+        ret
+# chamber eax -> eax = source dword (0: bits 0-31, 1: bits 16-47, 2: bits 32-63), edx =
+# shift within it; r8d = bits per chamber
+.Lhs_field:
+        imul    eax, r8d                        # b
+        lea     edx, [rax + r8]
+        cmp     edx, 32
+        jbe     9f
+        cmp     eax, 32
+        jae     8f
+        lea     edx, [rax - 16]
+        mov     eax, 1
+        ret
+8:      lea     edx, [rax - 32]
+        mov     eax, 2
+        ret
+9:      mov     edx, eax
+        xor     eax, eax
+        ret
+
+# ---------------------------------------------------------------- heur_xg
+# Exact mode: h = max over the lanes of D_p[cell_i][cell_j] (self lanes: dist[cell]), eight
+# lanes per vpgatherdd.  The cells come out of the state with one vpermd (picking the
+# dword that holds each field) and one vpsrlvd per side.  Clobbers rax, r8, ymm0-ymm6.
+heur_xg:
+        vmovq   xmm0, rdi
+        vpsrlq  xmm1, xmm0, 16
+        vpunpckldq xmm0, xmm0, xmm1             # dwords: s, s >> 16, s >> 32, -
+        vmovdqu ymm5, [r15 + H_GVMASK]
+        vpxor   xmm4, xmm4, xmm4                # max
+        lea     r8, [r15 + H_POOL]
+        mov     eax, [r15 + H_NGRP]
+        lea     rdi, [r15 + H_GV]
+1:      vmovdqu ymm1, [rdi + GV_IDXI]
+        vpermd  ymm1, ymm1, ymm0
+        vpsrlvd ymm1, ymm1, [rdi + GV_SHI]
+        vpand   ymm1, ymm1, ymm5                # cell i
+        vmovdqu ymm2, [rdi + GV_IDXJ]
+        vpermd  ymm2, ymm2, ymm0
+        vpsrlvd ymm2, ymm2, [rdi + GV_SHJ]
+        vpand   ymm2, ymm2, [rdi + GV_MSKJ]     # cell j (0 in a self lane)
+        vpsllvd ymm1, ymm1, [rdi + GV_SLI]      # row (u16 index in a self lane)
+        vpaddd  ymm1, ymm1, ymm2
+        vpaddd  ymm1, ymm1, [rdi + GV_BASE]
+        vpcmpeqd ymm3, ymm3, ymm3
+        vpxor   xmm2, xmm2, xmm2
+        vpgatherdd ymm2, [r8 + ymm1], ymm3      # the byte and the three after it
+        vpslld  ymm2, ymm2, 24
+        vpmaxud ymm4, ymm4, ymm2                # (max of the bytes, kept in the top byte)
+        add     rdi, GV_SIZE
+        dec     eax
+        jnz     1b
+        vextracti128 xmm1, ymm4, 1
+        vpmaxud xmm4, xmm4, xmm1
+        vpshufd xmm1, xmm4, 0x4E
+        vpmaxud xmm4, xmm4, xmm1
+        vpshufd xmm1, xmm4, 0xB1
+        vpmaxud xmm4, xmm4, xmm1
+        vmovd   eax, xmm4
+        shr     eax, 24
+        mov     edi, 0xFFFF
+        cmp     eax, 0xFF                       # unreachable (complete table)
+        cmove   eax, edi
+        ret
+
+# ---------------------------------------------------------------- heur_m2 / heur_m3
+# Merged mode with two or three chambers, everything in registers.  Pairs are in
+# descriptor order (0,1), (0,2), (1,2).  Value = D[pos_i][pos_j] + min(off_i, off_j).
+        .macro  MPAIR pi, piw, pj, pjw, k
+        movzx   eax, \piw
+        movzx   edx, byte ptr [r15 + H_PAIRS + \k*16 + P_SH1]
+        shlx    eax, eax, edx
+        movzx   edx, \pjw
+        lea     rax, [rax + rdx*2]
+        add     rax, [r15 + H_PAIRS + \k*16 + P_TAB]
+        movzx   eax, word ptr [rax]
+        mov     edx, \pi
+        mov     esi, \pj
+        shr     edx, 16
+        shr     esi, 16
+        cmp     esi, edx
+        cmovb   edx, esi
+        add     eax, edx
+        cmp     eax, r11d
+        cmova   r11d, eax
+        .endm
+heur_m2:
+        mov     r8d, [r15 + H_BITS]
+        mov     r9, [r15 + H_BMASK]
+        mov     rsi, [r15 + H_CP]
+        mov     rax, rdi
+        and     rax, r9
+        movzx   r11d, word ptr [rsi + C_DIST + rax*2]
+        mov     r10d, [rsi + C_POS + rax*4]     # pos | off << 16
+        shrx    rdi, rdi, r8
+        and     rdi, r9
+        mov     rsi, [r15 + H_CP + 8]
+        movzx   edx, word ptr [rsi + C_DIST + rdi*2]
+        cmp     edx, r11d
+        cmova   r11d, edx
+        mov     ecx, [rsi + C_POS + rdi*4]
+        MPAIR   r10d, r10w, ecx, cx, 0
+        mov     eax, r11d
+        ret
+heur_m3:
+        mov     r8d, [r15 + H_BITS]
+        mov     r9, [r15 + H_BMASK]
+        mov     rsi, [r15 + H_CP]
+        mov     rax, rdi
+        and     rax, r9
+        movzx   r11d, word ptr [rsi + C_DIST + rax*2]
+        mov     r10d, [rsi + C_POS + rax*4]
+        shrx    rdi, rdi, r8
+        mov     rax, rdi
+        and     rax, r9
+        mov     rsi, [r15 + H_CP + 8]
+        movzx   edx, word ptr [rsi + C_DIST + rax*2]
+        cmp     edx, r11d
+        cmova   r11d, edx
+        mov     ecx, [rsi + C_POS + rax*4]
+        shrx    rdi, rdi, r8
+        and     rdi, r9
+        mov     rsi, [r15 + H_CP + 16]
+        movzx   edx, word ptr [rsi + C_DIST + rdi*2]
+        cmp     edx, r11d
+        cmova   r11d, edx
+        mov     r9d, [rsi + C_POS + rdi*4]
+        MPAIR   r10d, r10w, ecx, cx, 0
+        MPAIR   r10d, r10w, r9d, r9w, 1
+        MPAIR   ecx, cx, r9d, r9w, 2
         mov     eax, r11d
         ret
 
@@ -1766,7 +2107,7 @@ astar:
         jb      2b
         mov     [rbp + L_GOAL], r13
         mov     rdi, r12
-        call    heur
+        call    [r15 + H_HFN]
         cmp     eax, INF16
         jae     .Las_err7
         mov     r14d, eax                       # f
@@ -1840,14 +2181,15 @@ astar:
         cmp     ecx, [r15 + H_NCH]
         jb      5b
         vmovdqu [rbp + L_SUCC], ymm0
-        # hash the four successors now and prefetch their slots
+        # hash the four successors now (one AVX-512DQ vpmullq) and prefetch their slots
         mov     rcx, HASHMUL
+        vpbroadcastq ymm1, rcx
+        vpmullq ymm1, ymm0, ymm1
+        vpsrlq  ymm1, ymm1, 64 - HBITS
+        vpmovqd [rbp + L_SLOT], ymm1
         .irp    d, 0, 1, 2, 3
-        mov     rax, [rbp + L_SUCC + \d*8]
-        imul    rax, rcx
-        shr     rax, 64 - HBITS
-        mov     [rbp + L_SLOT + \d*4], eax
-        shl     rax, 4
+        mov     eax, [rbp + L_SLOT + \d*4]
+        shl     eax, 4
         prefetcht0 [r15 + H_HTAB + rax]
         .endr
         cmp     r11d, ebx
@@ -1901,7 +2243,7 @@ astar:
         inc     qword ptr [r15 + H_DBG + 0xA8]  # heur calls
 #endif
         mov     rdi, r12
-        call    heur
+        call    [r15 + H_HFN]
         cmp     eax, INF16
         jae     .Las_next                       # dead end
         add     eax, ebx                        # f2

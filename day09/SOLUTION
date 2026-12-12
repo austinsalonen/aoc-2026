@@ -4,3 +4,4 @@ shared  = libday09.so
 python  = day09.py
 answer1 = 7984704548
 answer2 = 8771038389
+requires = x86-64 with AVX2, AVX-512 F/BW/VL/VBMI/VNNI, BMI1, BMI2

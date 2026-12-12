@@ -7,3 +7,4 @@ python  = day08.py
 # part 1 pqrpnrkjpnhgkjpq, part 2 rhgkkrnhgkjpqrhg
 answer1 = 4124326543076541
 answer2 = 2076623076541207
+requires = x86-64 with AVX2, FMA, AVX-512 F/BW/DQ/VL/VBMI

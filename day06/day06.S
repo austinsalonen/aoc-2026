@@ -1,4 +1,4 @@
-# day06.S -- AoC 2026 day 6 "Obscured Airfield", x86-64 AVX2 + BMI1/BMI2, no libc.
+# day06.S -- AoC 2026 day 6 "Obscured Airfield", x86-64 AVX-512 (F/BW/VL/VBMI) + BMI2, no libc.
 #
 # Exports the aoc.h contract: day06_load / day06_solve / day06_free, plus
 #   int day06_solve_with(void *h, int64_t *p1, int64_t *p2, const int32_t params[7])
@@ -16,7 +16,20 @@
 # holding the sum of its neighbours' IDs (24 bits) and its number of wires (8 bits),
 # and its grid position once known.
 #
-# Parse: 64 bytes at a time, vpsubb/vpmaxub/vpcmpeqb classify each byte as digit or
+# Parse (AVX-512, written for an AMD Ryzen 7 255 / Zen 4): pass 1 stores the position
+#   of every separator (non-digit) as a u16, two vpcompressw per 64 bytes.  Pass 2 takes
+#   16 numbers per step: number k ends at separator k and starts after separator k-1,
+#   so with at most 4 digits the 16 numbers lie in the 128 bytes after the step's
+#   first start; one vpermi2b gathers each number's 4 bytes into a dword (zero-masked
+#   above its length), vpmaddubsw/vpmaddwd make the IDs, a second vpermi2b fetches the
+#   separators ('-' marks a line's light A), a prefix max over the lanes (valignd +
+#   vpmaxsd, carried across steps without a loop-carried chain) gives every number its
+#   A and its position in A's list, and vpcompressd (into a register, then a plain
+#   store) keeps the list entries: the wires.  A scalar loop then applies the wires to
+#   the records (two read-modify-writes each, no data-dependent branch).  A text of
+#   64 KB or more, a number of 5+ digits or an empty number (none in the input) use
+#   the original scalar parse below instead.
+# Scalar parse: 64 bytes at a time, vpsubb/vpmaxub/vpcmpeqb classify each byte as digit or
 #   not, two vpmovmskb give a 64-bit separator mask and tzcnt/blsr walk the separators.
 #   The digits before a separator are the low nibbles of the 4 bytes before it: pext
 #   packs them, a mask by length drops the bytes that are not digits, pdep spreads them
@@ -37,10 +50,13 @@
 #   are the only other neighbours.  The grid array has a zero border and ID 0 is never
 #   a light, so missing neighbours contribute 0 and the recurrence needs no edge
 #   cases.  Row j depends only on rows j-1 and j-2, so the cells of a row are
-#   independent and the loop runs at throughput.  The centre is read straight from
+#   independent: 16 cells at a time, vpgatherdd fetches the sums of the row above and
+#   three vpmovzxwd loads its neighbours, then a scalar pass marks the cells placed.
+#   The centre is read straight from
 #   the array.  Each cell must be a fresh light and the wires of all cells must add up
-#   to twice the wires parsed, so every record the parse touched is in the grid and
-#   the next solve can reset exactly those (a failed solve resets all 65536).
+#   to twice the wires parsed.  The next solve resets the records of IDs up to the
+#   largest one seen and the grid rows used, with zmm stores (a failed solve resets
+#   all 65536 records).
 # Part 2: the drawing is the grid under one of the 8 symmetries of the square plus an
 #   offset.  Each symmetry is tried: light 1 fixes the offset, lights 2 and 3 must land on
 #   their spots, and the query's position follows.  Two symmetries placing the query at
@@ -53,7 +69,8 @@
 #   [20]        dirty    dword, set while a solve runs: records may hold stale data
 #   [0x1000]    node     65536 x 24-byte records, indexed by light ID
 #   [0x181000]  grid     (n+2) rows of STRIDE u16 IDs, zero border
-#   [0x18A000]  text     n bytes of input, followed by >= 64 zero bytes
+#   [0x18A000]  text     n bytes of input, followed by >= 256 zero bytes
+#   [sepoff] [edgeoff] [slotoff]  tables of the AVX-512 parse (offsets in the header)
 #
 # Error codes from solve: 1 an ID >= 65536 or longer than 8 digits, 2 no corner,
 #   3 not an n x n grid (n <= 127) or lights outside it, 4 a light named in params is
@@ -63,6 +80,10 @@
         .set    H_MAPLEN,   8
         .set    H_PREVN,    16
         .set    H_DIRTY,    20
+        .set    H_SEPOFF,   24                  # offsets of the AVX-512 parse's tables
+        .set    H_EDGEOFF,  32
+        .set    H_SLOTOFF,  40
+        .set    H_PREVMAX,  48                  # dword, largest ID of the last successful solve
         .set    NODE,       0x1000
         .set    NODE_BYTES, 0x180000            # 65536 * 24
         .set    GRID,       0x181000
@@ -108,7 +129,16 @@ day06_load:
         js      .Lfail_close
         mov     r12, [rsp + 48]                 # st_size
 
-        lea     r14, [r12 + TEXT + 64 + 4095]   # tables + text + slack, page rounded
+        lea     r13, [r12 + TEXT + 256 + 63]    # text + 256 slack, 64 rounded
+        and     r13, -64
+        mov     [rsp], r13                      # separator table: 2 (n + 1) + slack
+        lea     r13, [r13 + 2*r12 + 256 + 63]
+        and     r13, -64
+        mov     [rsp + 8], r13                  # wires: 4 n + slack
+        lea     r13, [r13 + 4*r12 + 256 + 63]
+        and     r13, -64
+        mov     [rsp + 16], r13                 # list positions: n + slack
+        lea     r14, [r13 + r12 + 256 + 4095]   # page rounded
         and     r14, -4096
         mov     eax, 9                          # mmap(0, len, RW, PRIVATE|ANON|POPULATE, -1, 0)
         xor     edi, edi
@@ -122,6 +152,12 @@ day06_load:
         jae     .Lfail_close
         mov     r15, rax                        # h
         mov     [r15 + H_MAPLEN], r14
+        mov     rax, [rsp]
+        mov     [r15 + H_SEPOFF], rax
+        mov     rax, [rsp + 8]
+        mov     [r15 + H_EDGEOFF], rax
+        mov     rax, [rsp + 16]
+        mov     [r15 + H_SLOTOFF], rax
 
         xor     r13d, r13d                      # bytes read so far
 .Lread:
@@ -209,29 +245,34 @@ day06_solve_with:
         vmovdqu [rsp + 120], xmm0
         mov     dword ptr [rsp + 136], 0
 
-        # ---- reset the records the previous solve touched: the lights in its grid ----
+        # ---- reset what the previous solve touched: the records of IDs up to its
+        # largest, and the grid rows it used (zmm stores) ----
         cmp     dword ptr [r15 + H_DIRTY], 0
         jne     .Lclear_all
         mov     r9d, [r15 + H_PREVN]
         test    r9d, r9d
-        jz      .Lclear_grid
-        lea     rdi, [r15 + GRID + (STRIDE + 1) * 2]
-        mov     ebx, r9d
-.Lclr_row:
-        mov     rsi, rdi
-        mov     ecx, r9d
-.Lclr_cell:
-        movzx   eax, word ptr [rsi]
-        lea     rax, [rax + rax*2]
-        vmovdqu [r15 + rax*8 + NODE], xmm0
-        mov     qword ptr [r15 + rax*8 + NODE + 16], 0
-        add     rsi, 2
-        dec     ecx
-        jnz     .Lclr_cell
-        add     rdi, STRIDE * 2
-        dec     ebx
-        jnz     .Lclr_row
-        jmp     .Lclear_grid
+        jz      .Lclear_done                    # nothing yet: all zero from the mmap
+        vpxord  zmm0, zmm0, zmm0
+        mov     eax, [r15 + H_PREVMAX]
+        inc     eax
+        lea     rcx, [rax + rax*2]
+        lea     rcx, [r15 + rcx*8 + NODE]       # end of the last record
+        lea     rdi, [r15 + NODE]
+.Lclr_rec:
+        vmovdqa64 [rdi], zmm0
+        add     rdi, 64
+        cmp     rdi, rcx
+        jb      .Lclr_rec
+        lea     eax, [r9 + 2]
+        imul    eax, eax, STRIDE * 2
+        lea     rcx, [r15 + rax + GRID]         # end of row prevn + 1
+        lea     rdi, [r15 + GRID]
+.Lclr_rows:
+        vmovdqa64 [rdi], zmm0
+        add     rdi, 64
+        cmp     rdi, rcx
+        jb      .Lclr_rows
+        jmp     .Lclear_done
 .Lclear_all:                                    # the last solve failed: reset every record
         vpxor   ymm0, ymm0, ymm0
         lea     rdi, [r15 + NODE]
@@ -244,8 +285,7 @@ day06_solve_with:
         sub     rdi, -128
         dec     ecx
         jnz     .Lclr_all
-.Lclear_grid:                                   # and the grid array
-        vpxor   ymm0, ymm0, ymm0
+                                                # and the grid array
         lea     rdi, [r15 + GRID]
         mov     ecx, GRID_BYTES / 128
 .Lclr_grid:
@@ -256,9 +296,205 @@ day06_solve_with:
         sub     rdi, -128
         dec     ecx
         jnz     .Lclr_grid
+.Lclear_done:
         mov     dword ptr [r15 + H_DIRTY], 1
 
-        # ---- parse ----
+        # ---- parse, AVX-512 path (falls back to the scalar parse below if the text
+        # is 64 KB or more, or holds a number of 5+ digits or an empty number) ----
+        mov     r8, [r15 + H_N]
+        cmp     r8, 65000
+        jae     .Lslow_parse
+        lea     r14, [r15 + TEXT]
+        mov     r11, [r15 + H_SEPOFF]
+        add     r11, r15                        # separator table (u16 positions)
+        mov     word ptr [r11 - 2], -1          # sentinel: "separator -1", next start 0
+        vpbroadcastb zmm20, byte ptr [rip + .Lc30]
+        vpbroadcastb zmm21, byte ptr [rip + .Lc9]
+        vmovdqa64 zmm4, [rip + .Lwidx0]         # words 0..31
+        vpbroadcastw zmm6, word ptr [rip + .Lw32]
+        vpaddw  zmm5, zmm4, zmm6                # words 32..63
+        vpaddw  zmm6, zmm6, zmm6                # 64
+        mov     rdx, r11
+        xor     ecx, ecx
+        mov     r9, -1
+        # Pass 1: positions of all separators (non-digits) as words, two vpcompressw
+        # into registers per 64 bytes, then plain stores.
+.Lp1:
+        vmovdqu8 zmm0, [r14 + rcx]
+        vpsubb  zmm0, zmm0, zmm20
+        vpcmpub k1, zmm0, zmm21, 6              # not a digit
+        mov     rax, r8
+        sub     rax, rcx
+        bzhi    rsi, r9, rax                    # bytes still in the text (bzhi reads
+        cmp     rax, 64                         #  only the low 8 index bits: clamp)
+        cmovae  rsi, r9
+        kmovq   k2, rsi
+        kandq   k1, k1, k2
+        kshiftrq k2, k1, 32
+        vpcompressw zmm0{k1}{z}, zmm4
+        vpcompressw zmm1{k2}{z}, zmm5
+        kmovq   rax, k1
+        mov     esi, eax
+        shr     rax, 32
+        popcnt  esi, esi
+        popcnt  eax, eax
+        vmovdqu16 [rdx], zmm0
+        vmovdqu16 [rdx + 2*rsi], zmm1
+        lea     rdx, [rdx + 2*rsi]
+        lea     rdx, [rdx + 2*rax]
+        vpaddw  zmm4, zmm4, zmm6
+        vpaddw  zmm5, zmm5, zmm6
+        add     rcx, 64
+        cmp     rcx, r8
+        jb      .Lp1
+        sub     rdx, r11
+        shr     rdx, 1                          # separators = numbers
+        mov     [rsp + 144], rdx
+
+        # Pass 2: 16 numbers per step.  Number k ends at separator k and starts after
+        # separator k-1; with at most 4 digits, 16 numbers lie in the 128 bytes after
+        # separator -1 of the step, so one vpermi2b gathers each number's 4 bytes
+        # (zero above its length) into a dword, vpmaddubsw/vpmaddwd turn them into the
+        # ID, and a second vpermi2b fetches the separators: '-' marks a line's light A.
+        # A prefix max over lanes finds each number's A (carried across steps) and its
+        # position in A's list; vpcompressd keeps the list entries (the wires).
+        mov     r12, [r15 + H_EDGEOFF]
+        add     r12, r15                        # wires: B | A << 16
+        mov     r13, [r15 + H_SLOTOFF]
+        add     r13, r15                        # wires: position in A's list
+        vpbroadcastw ymm22, word ptr [rip + .Lw1]
+        vpbroadcastw ymm23, word ptr [rip + .Lw4]
+        vmovdqa64 zmm24, [rip + .Lgidx]         # byte 4k+b <- byte k
+        vmovdqa64 zmm25, [rip + .Lglen]         # byte 4k+b <- byte 16+k
+        vpbroadcastd zmm26, [rip + .Lbm4]       # bytes b - 4
+        vpbroadcastd zmm27, [rip + .L3mb]       # bytes 3 - b
+        vpbroadcastd zmm28, [rip + .Lmadd1]     # bytes 10, 1, 10, 1
+        vpbroadcastd zmm29, [rip + .Lmadd2]     # words 100, 1
+        vmovdqa64 zmm30, [rip + .Lidx16m1]      # dwords k - 1
+        vpbroadcastd zmm31, [rip + .Lneg]       # -1000: prefix max fill
+        vpbroadcastb xmm19, byte ptr [rip + .Lcdash]
+        vpbroadcastd zmm18, [rip + .Lfifteen]
+        vpbroadcastd zmm17, [rip + .Lm16]       # -16
+        vpxord  zmm16, zmm16, zmm16             # largest ID
+        vpternlogd zmm15, zmm15, zmm15, 0xff    # carry: A = 0, V = -1 (no list yet)
+        vpxord  zmm14, zmm14, zmm14
+        vpxord  zmm13, zmm13, zmm13
+        xor     ebx, ebx                        # wires so far
+        xor     ecx, ecx                        # number index
+.Lp2:
+        mov     rax, [rsp + 144]
+        sub     rax, rcx                        # numbers left
+        mov     esi, 0xffff
+        bzhi    edi, esi, eax
+        cmp     rax, 16
+        cmovae  edi, esi
+        kmovw   k7, edi                         # real lanes
+        vmovdqu ymm1, [r11 + rcx*2]             # end_k
+        vmovdqu ymm2, [r11 + rcx*2 - 2]
+        vpaddw  ymm2, ymm2, ymm22               # start_k
+        vpsubw  ymm3, ymm1, ymm2                # len_k
+        vpcmpuw k1{k7}, ymm3, ymm23, 6          # more than 4 digits
+        vptestnmw k2{k7}, ymm3, ymm3            # or none
+        kortestw k1, k2
+        jnz     .Lslow_parse
+        movzx   eax, word ptr [r11 + rcx*2 - 2]
+        inc     eax
+        movzx   eax, ax                         # w = start of the step's first number
+        vpbroadcastw ymm2, eax
+        vpsubw  ymm1, ymm1, ymm2                # end_k - w
+        vinserti64x4 zmm1, zmm1, ymm3, 1
+        vpmovwb ymm1, zmm1                      # bytes: 0..15 end_k - w, 16..31 len_k
+        vpermb  zmm2, zmm24, zmm1
+        vpaddb  zmm2, zmm2, zmm26               # gather index end_k - 4 + b
+        vpermb  zmm3, zmm25, zmm1
+        vpcmpub k1, zmm3, zmm27, 6              # digit iff len_k > 3 - b
+        vmovdqu8 zmm8, [r14 + rax]
+        vmovdqu8 zmm9, [r14 + rax + 64]
+        vpermi2b zmm2{k1}{z}, zmm8, zmm9        # the numbers, right aligned in dwords
+        vpermi2b zmm1, zmm8, zmm9               # bytes 0..15: the separators
+        vpsubb  zmm2{k1}{z}, zmm2, zmm20
+        vpmaddubsw zmm2, zmm2, zmm28
+        vpmaddwd zmm2, zmm2, zmm29              # IDs
+        vpmaxud zmm16{k7}, zmm16, zmm2
+        vpcmpeqb k2{k7}, xmm1, xmm19            # heads: the number before a '-'
+        kandnw  k3, k2, k7                      # list entries (wires)
+        vmovdqa32 zmm0, zmm31
+        vmovdqa32 zmm0{k2}, [rip + .Lidx16]     # k for a head, -1000 otherwise
+        valignd zmm1, zmm0, zmm31, 15           # prefix max: the last head <= k
+        vpmaxsd zmm0, zmm0, zmm1
+        valignd zmm1, zmm0, zmm31, 14
+        vpmaxsd zmm0, zmm0, zmm1
+        valignd zmm1, zmm0, zmm31, 12
+        vpmaxsd zmm0, zmm0, zmm1
+        valignd zmm1, zmm0, zmm31, 8
+        vpmaxsd zmm0, zmm0, zmm1
+        vpmaxsd zmm1, zmm0, zmm15               # none yet: the carried -1 - (entries so far)
+        vpermd  zmm5, zmm18, zmm0               # next carries (no chain through them):
+        vpcmpd  k4, zmm5, zmm13, 5              #   if this step has a head,
+        vpermd  zmm6, zmm5, zmm2                #   A = its last head
+        vpaddd  zmm15, zmm5, zmm17              #   and V = last head - 16, at least -16
+        vpmaxsd zmm15, zmm15, zmm17
+        vmovdqa64 zmm0, zmm1
+        vpermi2d zmm0, zmm2, zmm14              # A_k (index < 0: the carried A)
+        vmovdqa32 zmm14{k4}, zmm6
+        vpsubd  zmm1, zmm30, zmm1               # position in A's list: k - V_k - 1
+        vpslld  zmm3, zmm0, 16
+        vpord   zmm3, zmm3, zmm2                # B | A << 16
+        vpmovdb xmm1, zmm1
+        vpcompressd zmm3{k3}{z}, zmm3
+        vpcompressb xmm1{k3}{z}, xmm1
+        vmovdqu32 [r12 + rbx*4], zmm3
+        vmovdqu8 [r13 + rbx], xmm1
+        kmovw   eax, k3
+        popcnt  eax, eax
+        add     rbx, rax
+        add     rcx, 16
+        cmp     rcx, [rsp + 144]
+        jb      .Lp2
+
+        vextracti64x4 ymm0, zmm16, 1            # largest ID
+        vpmaxud ymm0, ymm0, ymm16
+        vextracti128 xmm1, ymm0, 1
+        vpmaxud xmm0, xmm0, xmm1
+        vpshufd xmm1, xmm0, 0x4e
+        vpmaxud xmm0, xmm0, xmm1
+        vpshufd xmm1, xmm0, 0xb1
+        vpmaxud xmm0, xmm0, xmm1
+        vmovd   r10d, xmm0
+        vzeroupper
+        mov     [rsp + 120], rbx                # the wire check below: wires = this
+        mov     qword ptr [rsp + 128], 0
+        mov     dword ptr [rsp + 136], 0
+
+        # The records, one wire at a time: B gets A in slot (wires & 3), A gets B in
+        # slot 4 + k, both gain (ID | 1 << 24).
+        xor     ecx, ecx
+        test    rbx, rbx
+        jz      .Lparse_done
+.Lwire:
+        mov     eax, [r12 + rcx*4]
+        movzx   edi, byte ptr [r13 + rcx]
+        movzx   edx, ax                         # B
+        shr     eax, 16                         # A
+        lea     rsi, [rdx + rdx*2]
+        lea     rsi, [r15 + rsi*8 + NODE]
+        lea     r9, [rax + rax*2]
+        lea     r9, [r15 + r9*8 + NODE]
+        movzx   r8d, byte ptr [rsi + R_DEG]
+        and     r8d, 3
+        mov     word ptr [rsi + r8*2], ax       # B: adj[wires & 3] = A
+        add     eax, 0x1000000
+        add     [rsi + R_SUM], eax              # B: sum += A, wires++
+        mov     word ptr [r9 + rdi*2 + 8], dx   # A: adj[4 + k] = B
+        add     edx, 0x1000000
+        add     [r9 + R_SUM], edx               # A: sum += B, wires++
+        inc     rcx
+        cmp     rcx, rbx
+        jb      .Lwire
+        jmp     .Lparse_done
+
+.Lslow_parse:
+        # ---- parse, scalar ----
         # r14 text  r12 chunk base  rbx separator mask  rbp start of the current number
         # r10d largest ID.  The line's light A: r11d its ID, rdi its record, r8d its
         # dword as it was at the '-', r13d what this line has added to it so far (the
@@ -279,7 +515,7 @@ day06_solve_with:
         vpbroadcastb ymm15, byte ptr [rip + .Lc9]
 .Lchunk:
         cmp     r12, [rsp + 144]
-        jae     .Lparse_done
+        jae     .Lparse_done_v
         vmovdqu ymm0, [r14 + r12]
         vmovdqu ymm1, [r14 + r12 + 32]
         vpsubb  ymm0, ymm0, ymm14               # c - '0'
@@ -394,8 +630,9 @@ day06_solve_with:
         cmp     edx, 65536
         jb      .Lhave_id
         jmp     .Lerr_id
-.Lparse_done:
+.Lparse_done_v:
         vzeroupper
+.Lparse_done:
 
         # ---- grid recovery ----
         lea     r8, [r15 + NODE]
@@ -456,28 +693,52 @@ day06_solve_with:
         lea     r9d, [rsi + 1]                  # n
 
         # rows 1..n-1:  grid(i,j) = sum(grid(i,j-1)) - grid(i-1,j-1) - grid(i+1,j-1) - grid(i,j-2)
+        # 16 cells at a time: vpgatherdd fetches the sums of the row above, three
+        # vpmovzxwd loads its neighbours; then a scalar pass marks each new cell placed
+        # (it must not be placed before) and adds up its wires.
         # rdi = &grid(0, j-1), ebx = j, esi = i
+        vpbroadcastd zmm31, [rip + .Lsum24]
+        vpbroadcastd zmm30, [rip + .Lone32]
+        vpbroadcastd zmm29, [rip + .Lid_lim]
+        mov     r11d, 0xffff
         mov     ebx, 1
 .Lrow:
+        xor     esi, esi
+.Lvblk:
+        mov     eax, r9d
+        sub     eax, esi                        # cells left in this row
+        bzhi    ecx, r11d, eax
+        cmp     eax, 16
+        cmovae  ecx, r11d
+        kmovw   k2, ecx
+        kmovw   k1, ecx
+        vpmovzxwd zmm1, [rdi + rsi*2]           # the lights above
+        vpaddd  zmm2, zmm1, zmm1
+        vpaddd  zmm2, zmm2, zmm1                # record index * 3 (24 = 3 * 8 bytes)
+        vpxord  zmm3, zmm3, zmm3
+        vpgatherdd zmm3{k1}, [r8 + zmm2*8 + R_SUM]
+        vpandd  zmm3, zmm3, zmm31               # sum of their neighbours
+        vpmovzxwd zmm4, [rdi + rsi*2 - 2]
+        vpsubd  zmm3, zmm3, zmm4
+        vpmovzxwd zmm4, [rdi + rsi*2 + 2]
+        vpsubd  zmm3, zmm3, zmm4
+        vpmovzxwd zmm4, [rdi + rsi*2 - STRIDE * 2]
+        vpsubd  zmm3, zmm3, zmm4
+        vpsubd  zmm4, zmm3, zmm30
+        vpcmpud k3{k2}, zmm4, zmm29, 5          # a light, 1..65535?
+        kortestw k3, k3
+        jnz     .Lerr_shape
+        vpmovdw ymm4{k2}{z}, zmm3               # zero past the row: the border stays 0
+        vmovdqu [rdi + rsi*2 + STRIDE * 2], ymm4        # (a plain store forwards to loads)
+        add     esi, 16
+        cmp     esi, r9d
+        jb      .Lvblk
         xor     esi, esi
         mov     edx, ebx
         shl     edx, 8
         or      edx, 0x10000                    # j << 8 | placed, for the packed (i, j)
 .Lcell:
-        movzx   eax, word ptr [rdi + rsi*2]
-        lea     rax, [rax + rax*2]
-        mov     eax, [r8 + rax*8 + R_SUM]
-        and     eax, 0xffffff                   # sum of its neighbours
-        movzx   ecx, word ptr [rdi + rsi*2 - 2]
-        sub     eax, ecx
-        movzx   ecx, word ptr [rdi + rsi*2 + 2]
-        sub     eax, ecx
-        movzx   ecx, word ptr [rdi + rsi*2 - STRIDE * 2]
-        sub     eax, ecx
-        lea     ecx, [rax - 1]
-        cmp     ecx, 65535                      # a light, 1..65535?
-        jae     .Lerr_shape
-        mov     word ptr [rdi + rsi*2 + STRIDE * 2], ax
+        movzx   eax, word ptr [rdi + rsi*2 + STRIDE * 2]
         lea     rax, [rax + rax*2]
         lea     rax, [r8 + rax*8]
         cmp     dword ptr [rax + R_CI], 0       # placed before?
@@ -502,6 +763,7 @@ day06_solve_with:
         cmp     rax, r12
         jne     .Lerr_shape
         mov     [r15 + H_PREVN], r9d
+        mov     [r15 + H_PREVMAX], r10d
         mov     dword ptr [r15 + H_DIRTY], 0
 
         # ---- part 1: the centre, grid(m,m) with m = (n-1)/2 ----
@@ -678,6 +940,36 @@ day06_free:
         .byte    0, -1,  1,  0
         .byte    0,  1, -1,  0
         .byte    0, -1, -1,  0
+        .p2align 6
+.Lwidx0:
+        .word   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        .word   16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+.Lgidx:
+        .irp    k, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        .byte   \k, \k, \k, \k
+        .endr
+.Lglen:
+        .irp    k, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        .byte   \k, \k, \k, \k
+        .endr
+.Lidx16:
+        .int    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+.Lidx16m1:
+        .int    -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14
+.Lbm4:    .byte -4, -3, -2, -1
+.L3mb:    .byte 3, 2, 1, 0
+.Lmadd1:  .byte 10, 1, 10, 1
+.Lmadd2:  .word 100, 1
+.Lneg:    .int  -1000
+.Lsum24:  .int  0xffffff
+.Lone32:  .int  1
+.Lid_lim: .int  65535
+.Lfifteen: .int 15
+.Lm16:    .int  -16
+.Lw32:    .word 32
+.Lw1:     .word 1
+.Lw4:     .word 4
+.Lcdash:  .byte 45
 .Lc30:    .byte 0x30
 .Lc9:     .byte 9
 .Lcnl:    .byte 10 - 0x30                       # '\n' after the '0' subtraction

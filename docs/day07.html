@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Day 7: Lava Flows, in AVX2</title>
+<title>Day 7: Lava Flows, in AVX-512</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
@@ -12,46 +12,73 @@
   <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day06.html">Day 6</a><a class="cur" href="day07.html">Day 7</a><a href="day08.html">Day 8</a><a href="day09.html">Day 9</a><a href="day10.html">Day 10</a><a href="day11.html">Day 11</a><a href="day12.html">Day 12</a></nav>
 </div></header>
 <main>
-<h1>Day 7: Lava Flows <small>where is X, when the lines that define it never bottom out? Union-find with offsets, then sparse Gaussian elimination over the midpoints. 59 µs.</small></h1>
-<p><span class="pill a">day07.S</span><span class="pill t">AVX2</span><span class="pill t">BMI1/2</span><span class="pill t">FMA</span><span class="pill t">no libc</span><span class="pill">1000 lines</span></p>
+<h1>Day 7: Lava Flows <small>where is X, when the lines that define it never bottom out? Union-find with offsets, then sparse Gaussian elimination over the midpoints. 16 µs.</small></h1>
+<p><span class="pill a">day07.S</span><span class="pill t">AVX-512 BW/VL</span><span class="pill t">k-masks</span><span class="pill t">BMI1/2</span><span class="pill t">FMA</span><span class="pill t">no libc</span><span class="pill">Zen 4</span><span class="pill">1270 lines</span></p>
 
-<p class="lede">The input is 811 lines of three kinds: <code>A is at 10606,13707</code>, <code>B is +17,-161 from A</code> and <code>Z is between X and Y</code> (the midpoint). Part 1 asks where <code>SHOVEL</code> is; part 2 where <code>X</code> is. Part 1 is a tree walk. Part 2 is the trap: X's chain of definitions ends in names that are never placed anywhere, and most of the file is decoys, so following definitions gets nowhere. But every line is a pair of linear equations, and the decoys share enough unknowns that the whole set still pins X down. The Python reference hands all 811 lines to z3 (150 ms). The assembly folds the exact relations away with a union-find, then runs a sparse Gaussian elimination over the 369 midpoint equations in about 400 row operations.</p>
+<p class="lede">The input is 811 lines of three kinds: <code>A is at 10606,13707</code>, <code>B is +17,-161 from A</code> and <code>Z is between X and Y</code> (the midpoint). Part 1 asks where <code>SHOVEL</code> is; part 2 where <code>X</code> is. Part 1 is a tree walk. Part 2 is the trap: X's chain of definitions ends in names that are never placed anywhere, and most of the file is decoys, so following definitions gets nowhere. But every line is a pair of linear equations, and the decoys share enough unknowns that the whole set still pins X down. The Python reference hands all 811 lines to z3 (150 ms). The assembly folds the exact relations away with a union-find, then runs a sparse Gaussian elimination over the 369 midpoint equations in 408 row operations.</p>
 
 <h2>1. Part 1 is a tree: follow the definitions</h2>
 <p>SHOVEL depends on 158 of the 920 names mentioned in the file. The other lines are irrelevant: some define names twice (always consistently), 307 names are referred to but never defined at all. A memoised recursion from SHOVEL never looks at any of that. The animation walks the puzzle's example.</p>
 <div id="a1"></div>
 
 <h2>2. "at" and "from" are exact: union-find with offsets</h2>
-<p>An <code>at</code> or <code>from</code> line fixes the vector between two names exactly. The assembly keeps every name in a union-find whose members carry their offset from the class representative, with an invented 2049th name, the origin, that <code>at</code> lines point to. After one pass over the file all 442 such lines are consumed: each name is "representative + (dx, dy)", and a class that contains the origin is simply known. This is also where most of the decoy structure dissolves: two names given the same offset from the same never-placed base are the same point, and the union-find says so without anyone having to notice.</p>
-<p>The parse itself is the AVX2 part of the day. A name is one 8-byte load classified as capital letters with <code>vpsubb</code>/<code>vpminub</code>/<code>vpcmpeqb</code>, its length a <code>tzcnt</code> of the inverted mask, and the name itself a <code>bzhi</code> of the same qword, which is also its hash-table key. A number is the same load classified as digits, shifted left so the bytes after the digits fall off and zero bytes come in as leading zeros, then folded by three multiply-and-shift steps (pairs, quads, halves) into a value. There are no loops over characters.</p>
+<p>An <code>at</code> or <code>from</code> line fixes the vector between two names exactly. The assembly keeps every name in a union-find whose members carry their offset from the class representative, with an invented 2049th name, the origin, that <code>at</code> lines point to. The parse writes each such line out as a 16-byte record (a, b, dx, dy), and a separate tight loop then feeds the 442 records to the union-find: each name is "representative + (dx, dy)", and a class that contains the origin is simply known. This is also where most of the decoy structure dissolves: two names given the same offset from the same never-placed base are the same point, and the union-find says so without anyone having to notice.</p>
+<p>The parse is where the AVX-512 mask registers earn their place. The first version classified each token in turn (load, compare, <code>tzcnt</code>), so the start of every name and number waited on the end of the previous one, and a line was a chain of four of those. Now no token waits for another. Line ends come from a newline mask, one <code>vpcmpeqb</code> of a 64-byte block into <code>k1</code> and a <code>kmovq</code>, walked with <code>tzcnt</code>/<code>blsr</code>. Inside a line, one 32-byte load and two <code>vpcmpeqb</code> into <code>k1</code>/<code>k2</code>, a <code>kord</code> and a <code>kmovd</code> give the positions of all its spaces and commas, and every token boundary is a <code>tzcnt</code>/<code>blsr</code> step on that one mask. A name is then a <code>bzhi</code> of one 8-byte load, which is also its hash-table key. A number is one load shifted left so the bytes after the digits fall off and zero bytes come in as leading zeros, then folded into a value by three multiply-and-shift steps (pairs, quads, halves). There are no loops over characters, and consecutive lines overlap in the out-of-order window.</p>
 <div id="a2"></div>
 
 <h2>3. "between" needs algebra: eliminate</h2>
 <p>A midpoint line relates three classes: 2·rep(C) − rep(A) − rep(B) = (known offsets). Propagation can fire such an equation when two of the three are known, but the input has structures where nothing is ever two-thirds known: the simplest is a triangle whose three midpoints are given. No single equation yields a vertex, yet together the three fix all of them. That is Gaussian elimination, and it is what z3 does for the Python version.</p>
-<p>The assembly's matrix has one row per midpoint line over the class representatives (478 columns for this input, plus two right-hand sides for x and y). A row is an array of doubles indexed by column together with a 1024-bit occupancy map, and every column has the map of rows that hold it. Only occupied entries are ever read, so the matrix itself is never cleared between solves; only the maps are. Elimination then walks the columns in order: the first row holding column v is the pivot, every other row holding v subtracts k = row[v]/pivot[v] times the pivot over the pivot's occupied columns (a <code>tzcnt</code> walk of its map, one scalar FMA each, then a bit fix-up if an entry appeared or cancelled), and the pivot row is retired from the column maps. The targets' columns are the only ones never eliminated, so at the end any surviving row that holds one reads <em>coef · rep = rhs</em>. With two distinct targets the second's column is eliminated last and its pivot row, by then an equation in the two targets only, is kept to back-substitute. In this input a column is never held by more than five live rows and no row grows past 15 entries.</p>
+<p>The assembly's matrix has one row per midpoint line over the class representatives (478 columns for this input, plus two right-hand sides for x and y). A row is an array of doubles indexed by column together with a 1024-bit occupancy map, and every column has the map of rows that hold it. Each map also has a 16-bit summary of which of its sixteen words were ever written, so a walk visits one or two words, not sixteen. Only occupied entries are ever read, so the matrix itself is never cleared between solves; only the maps are. Elimination then walks the columns in order: the first live row holding column v is the pivot, every other row holding v subtracts k = row[v]/pivot[v] times the pivot over the pivot's occupied columns (a <code>tzcnt</code> walk of its map, one scalar FMA each, then a bit fix-up if an entry appeared or cancelled), and the pivot retires by clearing one bit in a live-row mask. Its bits stay in the column maps, and every read of a column map is ANDed with the mask. The targets' columns are the only ones never eliminated, so at the end any surviving row that holds one reads <em>coef · rep = rhs</em>. With two distinct targets the second's column is eliminated last and its pivot row, by then an equation in the two targets only, is kept to back-substitute. On this input that comes to 408 row operations touching 1161 entries in all, spread over 478 columns. The work is the walk per column, not the arithmetic, and no column is held by more than five live rows.</p>
 <div id="a3"></div>
 
 <h2>What was slow</h2>
-<p>Same machine, same session, best of 3000 solves of both parts in a tight loop (the harness's best-of-201 figure for the final version is 59 µs; the first version measured 432 µs there, in a slower power state):</p>
+<p>First, on the original machine (an Intel Core Ultra X7 358H, AVX2 only): best of 3000 solves of both parts in a tight loop, all in the same session (the harness's best-of-201 figure for that final version was 59 µs, and the first version measured 432 µs there in a slower power state):</p>
 <table class="t">
 <tr><th>Version</th><th>Change</th><th class="num">µs</th></tr>
 <tr><td>1</td><td>First correct version: dense rows of 480 doubles, zeroed per target, each row operation one <code>vfnmadd231pd</code> sweep of the whole row, then a sweep of compares to rebuild the row's occupancy map. Matrix built and eliminated once per target.</td><td class="num">195</td></tr>
 <tr><td>2</td><td>Only the pivot's occupied columns change, so walk its map and do one scalar FMA per entry; drop the matrix zeroing by treating an unoccupied entry as 0 on read. The dense sweep was 120 vector operations to change a dozen numbers.</td><td class="num">103</td></tr>
 <tr><td>3</td><td>One matrix and one elimination for both targets: skip both target columns, eliminate the second one last and keep its pivot row for back-substitution. And the <code>bt</code>/<code>btc</code>/<code>btr</code> instructions with a memory operand and a register bit offset are microcoded (about ten µops each); load the word, test the register, store.</td><td class="num">47</td></tr>
 </table>
-<p>The remaining 47 µs split roughly as 18 for parsing and the union-find, 15 for numbering the columns and filling the rows, 14 for the elimination. The parse is latency-bound: each name or number is a 25-cycle chain of load, compare, <code>tzcnt</code>, multiply and table probe, and a line has three or four of them.</p>
+<p>On Intel, those 47 µs split roughly as 18 for parsing and the union-find, 15 for numbering the columns and filling the rows, and 14 for the elimination. The parse was latency-bound: each name or number was a 25-cycle chain of load, compare, <code>tzcnt</code>, multiply and table probe, and a line had three or four of them.</p>
+
+<h2>Moving to Zen 4</h2>
+<p>The code now runs on an AMD Ryzen 7 255 (Zen 4: AVX-512 executed as two 256-bit halves, 32 KiB L1d, 1 MiB L2 per core). Unchanged, it took 32–34 µs there: 158k cycles, 553k instructions, IPC 3.5, and almost no branch mispredictions, because the harness repeats one input and the predictor learns it. The table shows each step. All rows are from one interleaved run of <code>./harness -c 6 -n 3001 7</code> on core 6: best of 3002 solves, then the minimum over five rounds. Other jobs were sharing the machine, so absolute numbers move by about ±1 µs between sessions, but the order of the rows does not.</p>
+<table class="t">
+<tr><th>Step</th><th>Change</th><th class="num">µs</th></tr>
+<tr><td>0</td><td>The Intel version, unchanged.</td><td class="num">33.8</td></tr>
+<tr><td>1</td><td>Elimination: <code>vptestmq</code> of a map's two zmm halves plus <code>kunpckbw</code> gives a 16-bit mask of its nonzero words, so the walks skip the empty ones instead of scanning sixteen words each time. The per-entry update and bit fix-up are inlined, with the reduced row's map word kept in a register, and both right-hand sides go through one 128-bit FMA. Instructions 553k → 355k.</td><td class="num">29.0</td></tr>
+<tr><td>2</td><td>Build: one pass resolves each midpoint line's three classes, columns and right-hand side, and packs them back over the line's record. The fill pass then needs no union-find calls and no generic "sync" routine (the only coefficient that can cancel is 2 − 1 − 1, when all three names are one class). Clearing uses zmm stores.</td><td class="num">25.8</td></tr>
+<tr><td>3</td><td>Parse rebuilt on k-masks, as described above: a newline mask decides where each line starts, and one space/comma mask per line gives every token boundary.</td><td class="num">22.2</td></tr>
+<tr><td>4</td><td>The parse only writes (a, b, dx, dy) records, and a separate loop does the union-find. Interleaved with the parse, each union's chain of parent loads filled the reorder buffer. Also, one 32-byte load per line in place of two 64-byte compares from memory: a 64-byte load at a line start almost always splits across two cache lines (22.1 → 21.2 µs measured on its own).</td><td class="num">21.4</td></tr>
+<tr><td>5</td><td>Retiring a pivot clears one bit in a live-row mask held in zmm22:zmm23 (a masked <code>vpandnq</code> with a broadcast one-hot qword). Before, it walked the pivot's columns and stored into each of their maps, which are exactly the maps the next columns load.</td><td class="num">19.6</td></tr>
+<tr><td>6</td><td>Only qword accesses to the maps in the elimination: 16-bit word summaries per row and column (a superset of the nonzero words) instead of <code>vptestmq</code> masks, and the live mask in memory. That is 22k more instructions but 11k fewer cycles (IPC 2.8 → 3.45). A map is written by 8-byte stores shortly before it is read, and Zen 4 cannot forward a store to a wider load, so each 64-byte load of a just-written map waited for the store to reach L1.</td><td class="num">18.1</td></tr>
+<tr><td>7</td><td>Lookups in the union loop and the build skip the <code>.Lfind</code> call when the name is a root or a root's child, which covers most of them. Path compression would change nothing for those.</td><td class="num">16.1</td></tr>
+<tr><td>8</td><td>Fewer instructions per column: the pivot scan stays in registers, and state goes to the frame only when there are rows to reduce. The parse keeps its newline mask and line end in registers, and the name probe has no counter (the table never holds more than 2047 names, so a free slot always ends the probe).</td><td class="num">15.9</td></tr>
+</table>
+<p>The final version runs in 77k cycles and 263k instructions per solve, at IPC 3.4. Measured by stopping early at each phase boundary, that is roughly: parse 28k cycles, union-find 4k, column numbering and right-hand sides 9.5k, clearing the maps 4k, filling the rows 7k, elimination 24k. Every phase is now bound by instruction count.</p>
+
+<h2>What did not work on Zen 4</h2>
+<ul>
+<li><strong>Vector map loads in the elimination.</strong> The step 1 and step 5 versions loaded each 128-byte map as two zmm and used <code>vptestmq</code>/<code>kunpckbw</code> to find its nonzero words. That takes fewer instructions than the qword walk, yet ran 13% more cycles (96k against 85k) because of the store-to-load forwarding stall described in step 6. The vector loads are now used only where the data was not just stored by scalar code: the text, the newline blocks, and the one final read of the target's column.</li>
+<li><strong>Generation-tagged name keys instead of clearing the 16 KiB name table.</strong> <code>pext</code> squeezes a name to 40 bits (5 per letter), and the slot stores those bits plus a 24-bit solve counter, so slots from older solves read as free. On the parse alone, with warm caches, skipping the clear saved 16% of its cycles. In the full solve, where the elimination has already flushed L1, it was a loss: 22.5 µs against 21.2, because the <code>pext</code> and the generation check add latency to every probe.</li>
+<li><strong>Skipping the pivot setup and the frame copy when a column has a single live row,</strong> with a <code>vpcompressq</code> pulling the one nonzero word out of its register. No measurable change (95.5k against 95.6–97.2k cycles), so it was dropped for the simpler code.</li>
+<li><strong>Never touching the upper 512 bits of a map when there are at most 512 rows and columns</strong> (zero-masked loads and masked stores via <code>k6</code>/<code>k7</code>). 1–2% slower.</li>
+<li><strong>Clearing only the map words that the previous solve's summaries recorded,</strong> instead of all 108 KiB. That is fewer bytes stored but 17k more instructions: 16.1 µs against 15.5.</li>
+<li><strong>Reordering the line-type dispatch</strong> (between-lines first) and unrolling the clearing loop: both within noise.</li>
+</ul>
 
 <h2>Why it is fast</h2>
 <ul>
 <li><strong>Two solvers, each for what it is good at.</strong> Exact offsets are a union-find problem: 442 lines disappear in one linear pass with path compression. Only the 369 midpoint equations become a matrix, and that matrix is tiny.</li>
-<li><strong>Sparse means sparse.</strong> Rows hold three entries at the start and at most 15 ever; a column is in at most five live rows. The occupancy maps make "which rows hold v" and "which columns does the pivot touch" into <code>tzcnt</code>/<code>blsr</code> walks, so the elimination does work proportional to the entries that actually change: about 400 row operations of a dozen entries.</li>
-<li><strong>Never initialise what you will not read.</strong> The matrix is addressed by column but validated by bitmap, so no memset; the two 60 KB bitmaps are the only state cleared per solve.</li>
+<li><strong>Sparse means sparse.</strong> Rows start with three entries, and a column is in at most five live rows. The occupancy maps and their word summaries make "which rows hold v" and "which columns does the pivot touch" into <code>tzcnt</code>/<code>blsr</code> walks over one or two words, so the elimination does work proportional to the entries that actually change: 408 row operations, 1161 entry updates.</li>
+<li><strong>Never initialise what you will not read.</strong> The matrix is addressed by column but validated by bitmap, so there is no memset. A retired pivot stays in the column maps and is masked out by one live-row bit. The row and column maps in use (108 KiB of zmm stores) are the only bulk state cleared per solve.</li>
 <li><strong>The slot is the id.</strong> Names are interned into a 2048-slot table keyed by their own bytes, and the slot index indexes every other per-name table: no id allocation, no second lookup.</li>
-<li><strong>Parse without character loops.</strong> One 8-byte load per token, a vector compare to classify it, <code>tzcnt</code> for its length, <code>bzhi</code> or three multiplies to turn it into a value.</li>
+<li><strong>Parse without character loops or chains.</strong> One mask per line from <code>vpcmpeqb</code> into k-registers gives every token boundary, and a newline mask gives every line start. Then <code>bzhi</code> or three multiplies turn a token into a value. Lines do not wait for each other.</li>
+<li><strong>Mind the store forwarding.</strong> On Zen 4, a wide vector load of data that was just written by narrower scalar stores waits for those stores to reach L1. The elimination's bitmaps are written and read a qword at a time for this reason.</li>
 <li><strong>Doubles are fine here.</strong> Coefficients are small rationals with power-of-two and small denominators; an entry below 10<sup>−9</sup> is a cancelled one, and the answer must land within 10<sup>−3</sup> of an integer or the solve reports an error. Three decoy names in the input are genuinely at half-integer positions and are reported as such.</li>
 </ul>
 
-<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+<footer>Solutions written by Claude via Claude Code; benchmarked on an AMD Ryzen 7 255 (Zen 4), originally written for an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
 </main>
 
 <script src="anim.js"></script>
@@ -155,20 +182,20 @@
     ".Lfind_root:                    # second walk: re-parent to the root",
     "        ...",
     "",
-    ".Lunion:                        # pos(esi) = pos(edi) + (F_DX, F_DY)",
-    "        call    .Lfind          # a",
-    "        mov     [rbp + F_RA], eax",
-    "        mov     [rbp + F_OAX], ecx",
-    "        mov     [rbp + F_OAY], edx",
-    "        mov     edi, [rbp + F_B]",
-    "        call    .Lfind          # b",
-    "        cmp     eax, [rbp + F_RA]",
-    "        je      .Lunion_same    # already one class: check d",
-    "        mov     [r15 + PARENT + rax*4], esi   # rep(b) under rep(a)",
-    "        mov     r8d, [rbp + F_OAX]",
-    "        add     r8d, [rbp + F_DX]",
-    "        sub     r8d, ecx                      # oa + d - ob",
-    "        mov     [r15 + OFFX + rax*4], r8d",
+    ".Lu_rec:                        # record (a, b, dx, dy): pos(b) = pos(a) + d",
+    "        mov     edi, [rbx]      # a",
+    "        FIND                    # inline for a root or its child, else .Lfind",
+    "        mov     r14d, eax       # rep(a)",
+    "        mov     esi, ecx",
+    "        add     esi, [rbx + 8]  # (esi, r13d) = oa + d",
+    "        lea     r13d, [rdx + dy]",
+    "        mov     edi, [rbx + 4]  # b",
+    "        FIND",
+    "        cmp     eax, r14d",
+    "        je      .Lu_same        # already one class: check d",
+    "        mov     [r15 + PARENT + rax*4], r14d  # rep(b) under rep(a)",
+    "        sub     esi, ecx                      # oa + d - ob",
+    "        mov     [r15 + OFFX + rax*4], esi",
     "        ...",
     "        ret",
   ];
@@ -196,9 +223,9 @@
       '<b><code>B is +10,+5 from A</code>:</b> find(A), find(B), link B\'s class under A\'s with offset oa + d − ob = (+110, +205).',
       '<b><code>C is -4,+8 from D</code>:</b> D is not placed anywhere in the file. C and D still form a class, floating, with C = D + (−4, +8).',
       '<b><code>E is -4,+8 from D</code>:</b> same offset from the same base. E lands in D\'s class at the same offset as C: C and E are the same point, and nobody had to notice. This is the real input\'s <code>DNNBJ</code>/<code>SPWH</code> trick.',
-      '<b><code>D is +20,-3 from B</code>:</b> the floating class is linked under the grounded one. Path compression rewrites every member as an offset from the root: C = E = origin + (126, 210). One pass, 442 real-input lines gone.',
+      '<b><code>D is +20,-3 from B</code>:</b> the floating class is linked under the grounded one. Path compression rewrites every member as an offset from the root: C = E = origin + (126, 210). One pass over the parse\'s records, 442 real-input lines gone.',
     ][i],
-    lines: i === 0 ? [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29] : i === 4 ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] : [16, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+    lines: i === 0 ? [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29] : i === 4 ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] : [16, 22, 23, 24, 25, 26, 27, 28, 29],
     draw(ctx) {
       ctx.text(ctx.g, 20, 24, LINES.slice(0, i + 1).join('    ·    '), 'lbl m', { 'font-size': 11 });
       const t = ctx.text(ctx.g, 20, 42, l, 'lbl m b', { 'font-size': 12 }); t.style.fill = 'var(--acc)';
@@ -242,36 +269,36 @@
   console.assert(Cx === C[0] && Cy === C[1], 'triangle', Cx, Cy);
   const CODE = [
     ".Lreduce:                       # column v = r13d",
-    "        snapshot colbits[v] -> F_SNAP   # the rows holding v",
-    "        tzcnt   rbx, first word         # pivot p: the first of them",
-    ".Lreduce_bit:                   # every other row i holding v",
-    "        tzcnt   r11, rax",
-    "        blsr    rax, rax",
-    "        call    .Lrowop         # k = row_i[v] / row_p[v] -> xmm15; rhs -= k*rhs_p",
-    ".Lreduce_q:                     # walk the pivot's occupied columns",
-    "        mov     r9, [rowbits_p + r10*8]",
-    ".Lreduce_col:",
+    "        movzx   r10d, COLSUM[v]         # words of colbits[v] ever written",
+    "        mov     rdx, colbits[v][q]      # one qword per such word,",
+    "        and     rdx, LIVE[q]            # minus the retired rows",
+    "        tzcnt   rbx, rdx                # pivot p: the first of them",
+    ".Lreduce_bits:                  # every other row i holding v",
+    "        tzcnt   r11, rdx",
+    "        blsr    rdx, rdx",
+    "        vdivsd  xmm15, row_i[v], row_p[v]   # k",
+    "        vfnmadd231pd rhs_i, k, rhs_p    # both right-hand sides at once",
+    ".Lrw_word:                      # summarised words of the pivot's map",
+    "        mov     r9, [rowbits_p + q*8]",
+    "        mov     rax, [rowbits_i + q*8]  # row i's word stays in rax",
+    ".Lrw_col:",
     "        tzcnt   rsi, r9",
     "        blsr    r9, r9",
-    "        cmp     esi, r13d       # v itself is zeroed exactly afterwards",
-    "        je      .Lreduce_col",
-    "        call    .Lupdate",
-    "        jmp     .Lreduce_col",
-    "",
-    ".Lupdate:                       # row_i[c] -= k * row_p[c]",
     "        vmovsd  xmm0, [row_p + rsi*8]",
-    "        mov     rdx, [rowbits_i + (rsi>>6)*8]",
-    "        vxorpd  xmm1, xmm1, xmm1",
-    "        bt      rdx, rsi        # does row i hold c?",
-    "        jnc     1f              # no: its entry reads as 0",
+    "        bt      rax, rsi        # does row i hold c?",
+    "        jnc     .Lrw_absent     # no: its entry reads as 0",
     "        vmovsd  xmm1, [row_i + rsi*8]",
-    "1:      vfnmadd231sd xmm1, xmm15, xmm0",
+    "        vfnmadd231sd xmm1, xmm15, xmm0",
     "        vmovsd  [row_i + rsi*8], xmm1",
-    "        jmp     .Lsync          # fix the two bitmaps if it appeared or cancelled",
+    "        |xmm1| < 1e-9: btc rax, rsi; xor colbits[c]",
+    "        test    r9, r9",
+    "        jnz     .Lrw_col",
+    "        mov     [rowbits_i + q*8], rax",
+    "        clear bit v of row i (a rounding residue)",
     "",
     ".Lretire:                       # pivot p leaves the live set",
-    "        for c in rowbits_p: btr colbits[c], p",
-    "        rowbits_p = 0",
+    "        btr     LIVE[p / 64], p # its bits stay in the column maps",
+    "                                # (every read ANDs LIVE)",
   ];
   const X0 = 150, W = 54, G = 4, Y0 = 44, DY = 30;
   const f = x => Number.isInteger(x) ? String(x) : x.toFixed(2).replace(/\.?0+$/, '');
@@ -298,10 +325,10 @@
   }
   const steps = [
     { cap: `<b>Three midpoints of a triangle.</b> P = (${P}), Q = (${Q}), R = (${R}) are placed; A, B, C are not. Each line is a row −rep(A) − rep(B) = −2P over the columns A, B, C with the known midpoint on the right. Every column is in exactly two rows, so no row is ever two-thirds known: propagation is stuck. The target is C.`, lines: [1], draw(ctx) { drawFrame(ctx, frames[0], false); } },
-    { cap: '<b>Column A.</b> The rows holding A are the first and third (column map: rows 1 and 3). The first is the pivot; k = (−1)/(−1) = 1, so row 3 −= row 1 over the pivot\'s columns A and B: A cancels (zeroed exactly), B appears with +1. Both bitmaps are fixed up as entries appear or vanish.', lines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27], draw(ctx) { drawFrame(ctx, frames[1], true); } },
-    { cap: '<b>Retire the pivot.</b> Row 1 is removed from the maps of A and B. It still says −A − B = −2P, which would give A once B is known, but nothing else needs it: with A eliminated from every other row, the remaining rows\' solutions project onto the remaining columns exactly.', lines: [29, 30, 31], draw(ctx) { drawFrame(ctx, frames[2], true); } },
-    { cap: '<b>Column B.</b> Rows 2 and 3 hold it. Row 2 pivots; k = 1/(−1) = −1, so row 3 += row 2: B cancels, C becomes −2, the right-hand side becomes −2R + 2P − 2Q.', lines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27], draw(ctx) { drawFrame(ctx, frames[3], true); } },
-    { cap: `<b>Done.</b> Row 2 retires. Column C is the target and is never eliminated; the surviving row reads −2·rep(C) = ${f(fin.r[0])}, ${f(fin.r[1])}, so C = (${Cx}, ${Cy}) = Q + R − P. On the real input the same walk visits 478 columns and does about 400 such row operations, none longer than 15 entries.`, lines: [29, 30, 31], draw(ctx) { drawFrame(ctx, frames[4], true); } },
+    { cap: '<b>Column A.</b> The rows holding A are the first and third (column map: rows 1 and 3). The first is the pivot; k = (−1)/(−1) = 1, so row 3 −= row 1 over the pivot\'s columns A and B: A cancels (zeroed exactly), B appears with +1. Both bitmaps are fixed up as entries appear or vanish.', lines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27], draw(ctx) { drawFrame(ctx, frames[1], true); } },
+    { cap: '<b>Retire the pivot.</b> Row 1\'s bit in the live-row mask is cleared; it stays in the maps of A and B, but every later read of a column map is ANDed with the mask. It still says −A − B = −2P, which would give A once B is known, but nothing else needs it: with A eliminated from every other row, the remaining rows\' solutions project onto the remaining columns exactly.', lines: [29, 30, 31], draw(ctx) { drawFrame(ctx, frames[2], true); } },
+    { cap: '<b>Column B.</b> Rows 2 and 3 hold it. Row 2 pivots; k = 1/(−1) = −1, so row 3 += row 2: B cancels, C becomes −2, the right-hand side becomes −2R + 2P − 2Q.', lines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27], draw(ctx) { drawFrame(ctx, frames[3], true); } },
+    { cap: `<b>Done.</b> Row 2 retires. Column C is the target and is never eliminated; the surviving row reads −2·rep(C) = ${f(fin.r[0])}, ${f(fin.r[1])}, so C = (${Cx}, ${Cy}) = Q + R − P. On the real input the same walk visits 478 columns and does 408 such row operations, 1161 entry updates in all.`, lines: [29, 30, 31], draw(ctx) { drawFrame(ctx, frames[4], true); } },
   ];
   Anim('a3', { vb: '0 0 560 150', code: CODE, steps, ms: 3400 });
 })();

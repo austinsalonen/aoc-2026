@@ -1,4 +1,4 @@
-# Day 6 -- AVX2 assembly solution, no libc.
+# Day 6 -- AVX-512 assembly solution, no libc.
 #   make        builds libday06.so (for ../harness) and ./day06 (standalone driver)
 #   make test   runs the example with its anchors (expects 6 and 12,22), then the input
 CC    = gcc

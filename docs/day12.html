@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Day 12: Warped Workshop, in AVX2</title>
+<title>Day 12: Warped Workshop, in AVX-512</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
@@ -12,45 +12,79 @@
   <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day06.html">Day 6</a><a href="day07.html">Day 7</a><a href="day08.html">Day 8</a><a href="day09.html">Day 9</a><a href="day10.html">Day 10</a><a href="day11.html">Day 11</a><a class="cur" href="day12.html">Day 12</a></nav>
 </div></header>
 <main>
-<h1>Day 12: Warped Workshop <small>the shortest walk across a maze of 6·10<sup>12</sup> cells on a side that is never built: each level of the recursion is a sum along routes read once from the maze's tree. 64 µs.</small></h1>
-<p><span class="pill a">day12.S</span><span class="pill t">AVX2</span><span class="pill t">BMI2</span><span class="pill t">no libc</span><span class="pill">1430 lines</span></p>
+<h1>Day 12: Warped Workshop <small>the shortest walk across a maze of 6·10<sup>12</sup> cells on a side that is never built: each level of the recursion is a sum along routes read once from the maze's tree. 23 µs.</small></h1>
+<p><span class="pill a">day12.S</span><span class="pill t">AVX-512 VBMI</span><span class="pill t">AVX-512BW/VL</span><span class="pill t">BMI2</span><span class="pill t">no libc</span><span class="pill">1710 lines</span></p>
 
 <p class="lede">The workshop schematic lists 36 room types. Each has a recursive diagram, a 19 × 19 grid of room names, and a mundane diagram, a 19 × 19 grid of walls and floor with one door in the middle of each wall. The workshop is room T, expanded recursively eight times and then deployed in mundane mode: a square of 19<sup>10</sup> ≈ 6·10<sup>12</sup> cells on a side. Wanted: the fewest steps from any floor cell of the leftmost column to any floor cell of the rightmost column. For the 5 × 5 example that is 19 472 200 steps across a 9 765 625-cell map; for the puzzle input it is 809 333 875 420 282.</p>
 
 <h2>1. A room is four doors</h2>
-<p>Nothing about the inside of a room matters except how far its doors are from each other. The first thing the assembly does is turn every mundane diagram into a 4 × 4 table of door-to-door distances, by breadth-first search from each door. The search is bit-parallel: a row of the room is one dword of floor bits, 24 rows fill three <code>ymm</code> registers, and one step of the search is the frontier shifted left and right (<code>vpslld</code>, <code>vpsrld</code>), rotated up and down a lane (<code>vpermd</code> with a lane-0 or lane-7 patch from the neighbouring register), ANDed with the floor and with NOT visited. A <code>vptest</code> against the other three doors' bits catches the rare step on which a door enters the frontier; that step count is the distance. Doors that cannot reach each other stay at infinity, and in the example room 9 only its top and right doors connect at all.</p>
+<p>Nothing about the inside of a room matters except how far its doors are from each other. The first thing the assembly does is turn every mundane diagram into a 4 × 4 table of door-to-door distances, by breadth-first search from the doors. The search is bit-parallel: a row of the room is one dword of floor bits, 24 rows fill three <code>ymm</code> registers, interleaved so that register j, lane i holds row 3i + j. Then the row above a row of R1 is the same lane of R0, and the row above R2's is the same lane of R1; only R0's row above and R2's row below need a <code>valignd</code> (one lane across from the neighbouring register). One step of the search is the frontier doubled (<code>vpaddd</code>, a left shift any ALU pipe runs) and shifted right, ORed with the rows above and below and ANDed with the floor not yet visited, two <code>vpternlogd</code> per register. A <code>vptest</code> against the later doors' bits catches the rare step on which a door enters the frontier; that step count is the distance. Doors that cannot reach each other stay at infinity, and in the example room 9 only its top and right doors connect at all.</p>
+<p>Three things keep the number of steps down. The table is symmetric, so the search from door a only looks for the doors after it and door 3 is never searched from. A search that reaches a door has learned that door's component: the search from that door later stops at the last later door in it, or does not run at all when there is none, instead of flooding the rest of the room to prove the others unreachable. And the test for an empty frontier runs every other step (a step past an empty frontier finds nothing). For the 36 rooms of the puzzle input, 3725 steps (four full searches per room) became 2219.</p>
 <div id="a1"></div>
 
 <h2>2. The block is a maze, and the maze is a tree</h2>
 <p>A room deployed recursively is an n × n arrangement of smaller blocks, and the facing doors of two neighbouring blocks are one step apart. So a block of any level is again a graph on doors, and the distances between its own doors come from the tables of its sub-blocks plus one step per junction crossed. Done naively that is a Dijkstra run per room type, per door, per level over a graph of 4 n<sup>2</sup> nodes, which is what the Python reference does in 288 ms.</p>
 <p>Two properties of the schematic make it much cheaper, and the assembly checks both rather than assuming them. First, inside every block the only doors on the outer wall that lead anywhere are the four middle ones: a door elsewhere on the wall dead-ends inside its own block, so a path through the workshop can only ever enter and leave a block through its middle doors, and every block, at every level, is a four-door room like the ones in part 1. Second, the graph of junctions inside a block is a forest. There is exactly one way from one middle door to another, so the shortest path is the only path, and its length is a fixed sum: the sub-blocks it crosses, each from one door to another, plus the junctions between them. Those sequences, the routes, depend only on which door pairs the sub-blocks connect, not on the distances, so they are built once and reused at every level.</p>
-<p>Finding the routes still means finding the one path in a maze of up to 760 junctions per room type, 36 times, and a first version did it with a scalar breadth-first search over every junction: 190 of its 220 µs. Almost all of that was dead ends. The version below peels them off first, bit-parallel on the whole grid: ten bitmaps of the n × n cells (for each of the six door pairs, whether the cell's room connects them; for each door, whether it is still alive), and a round of peeling keeps a door alive only while its connected group has at least two doors sitting on alive junctions. One round is about 250 vector instructions; 15 to 23 rounds leave the paths between the middle doors and nothing else. Then the scalar search runs over what is left, a few dozen junctions, recording for each one its parent and which room it crossed through which doors. A junction seen twice is a cycle and a door on the outer wall that survives the peeling is a hole in the four-door model; either is an error code, never a wrong answer.</p>
+<p>Finding the routes still means finding the one path in a maze of up to 760 junctions per room type, 36 times, and a first version did it with a scalar breadth-first search over every junction: 190 of its 220 µs. Almost all of that was dead ends. The version below peels them off first, bit-parallel on the whole grid: ten bitmaps of the n × n cells (for each of the six door pairs, whether the cell's room connects them; for each door, whether it is still alive), and a round of peeling keeps a door alive only while its connected group has at least two doors sitting on alive junctions. With AVX-512 every step of that rule is one <code>vpternlogd</code> (X<sub>a</sub> = alive and facing an alive door, Q<sub>ab</sub> = P<sub>ab</sub> &amp; X<sub>a</sub> &amp; X<sub>b</sub>, and each door's keep in three more), the twelve alive bitmaps live in <code>ymm16</code>–<code>ymm27</code> for the whole loop, and a round is about 130 instructions; 15 to 23 rounds leave the paths between the middle doors and nothing else.</p>
+<p>Then a depth-first walk from the first live middle door goes over what is left, a few dozen junctions, keeping its path from the root: one crossing (room type, door in, door out) per cell. Reaching another middle door, the path is that pair's route and is copied out. The route between two middle doors that are not the root comes from their two routes from the root: they agree up to a cell that both leave by different doors, which becomes one direct crossing, followed by the two tails. Along a corridor the next cell is one table load and an add (a per-cell table, built with <code>vpermi2b</code> lookups and one <code>vpshufb</code>, of where each entry door's first exit leads), so the walk is not a chain of three dependent lookups. A junction seen twice is a cycle and a door on the outer wall that survives the peeling is a hole in the four-door model; either is an error code, never a wrong answer.</p>
 <div id="a2"></div>
 
 <h2>3. Nine levels of adds</h2>
-<p>With the routes in hand, a level is trivial: for each room type and each connected pair of its doors, add up the level-below entries along the route and add the junction count. For the puzzle input that is 2150 qword adds for all 36 tables, about 0.7 µs. After each level the connectivity pattern of every table is compared with the one the routes were built from (<code>vpcmpeqq</code> against infinity, <code>vmovmskpd</code>, 16 bits per room type); if any changed, the routes are rebuilt before the next level. The example needs that once: room T's own diagram connects only its left and right middle doors, so from level 1 on T is a two-door room, not a four-door one. The puzzle input's pattern never changes. Nine levels (the recursive diagram, then eight expansions) and the answer is the left-to-right entry of T's table.</p>
+<p>With the routes in hand, a level is trivial: for each room type and each connected pair of its doors, add up the level-below entries along the route and add the junction count. For the puzzle input that is 2150 qword adds for all 36 tables, about 0.45 µs: the routes are compiled into one flat program, a 16-byte record per routed door pair (crossings, the two table offsets, the junction count) followed by the crossings as byte offsets into the level below, four per loop trip in two add chains. Pairs with no route are not in the program; a short fill list writes infinity there for the two levels after a rebuild. After each level the connectivity pattern of every table is compared with the one the routes were built from (two <code>vpcmpneqq</code> against infinity into mask registers and a <code>kunpckbw</code>, 16 bits per room type); if any changed, the routes are rebuilt before the next level. The example needs that once: room T's own diagram connects only its left and right middle doors, so from level 1 on T is a two-door room, not a four-door one. The puzzle input's pattern never changes. Nine levels (the recursive diagram, then eight expansions) and the answer is the left-to-right entry of T's table.</p>
 <div id="a3"></div>
 
 <h2>What was slow</h2>
 <table class="t">
 <tr><th>Version</th><th>Approach</th><th class="num">time</th></tr>
 <tr><td>Python</td><td>Door tables per level by Dijkstra over the n × n arrangement, dropping doors that reach no other door.</td><td class="num">288 ms</td></tr>
-<tr><td>day12.S, first</td><td>Routes by a scalar breadth-first search over every junction of every room type, then nine levels of sums.</td><td class="num">220 µs</td></tr>
-<tr><td>day12.S</td><td>Dead ends peeled bit-parallel first; the search only walks the 15% of junctions that survive.</td><td class="num">64 µs</td></tr>
+<tr><td>day12.S, first (Intel)</td><td>Routes by a scalar breadth-first search over every junction of every room type, then nine levels of sums.</td><td class="num">220 µs</td></tr>
+<tr><td>day12.S, Intel</td><td>Dead ends peeled bit-parallel first; the search only walks the 15% of junctions that survive. AVX2, on the Intel Core Ultra X7 358H it was written for.</td><td class="num">64 µs</td></tr>
+<tr><td>same code, Ryzen</td><td>The AVX2 version unchanged on the AMD Ryzen 7 255 (Zen 4): 241 000 cycles, 781 000 instructions.</td><td class="num">48.5 µs</td></tr>
+<tr><td>day12.S</td><td>Reworked for Zen 4 with AVX-512 on <code>ymm</code> registers: 108 000 cycles, 384 000 instructions.</td><td class="num">23 µs</td></tr>
 </table>
-<p>Where the 64 µs go (tight loop, 53 µs; the harness figure includes its clock reads and a cold cache line or two): parsing and the 64-entry name lookup 3 µs; the 144 room searches 15 µs; peeling, the search and the routes 29 µs; the nine levels 7 µs. The peeling is now the largest piece, and it is bound by the dependency through the alive bitmaps: every round reads the one before. The room searches are the other candidate: they run one door at a time, and interleaving two of them would hide most of the latency of the shift-rotate-AND chain.</p>
+<p>Where the 23 µs go (perf counters around the solve, best of 3001 on core 4, at the 4.7 GHz the core runs: 108 000 cycles): parsing, the name lookup and the junction tables 1.3 µs; the room searches 4.1 µs; per room type the pair bitmaps, alive bytes and exit tables 3.5 µs; peeling 5.1 µs; the walks and the routes 4.8 µs; the nine levels 4.1 µs. The AVX2 code on the same Ryzen spent 3, 13.7, 28 (bitmaps, peeling, search and routes together) and 6.6 µs on the same pieces.</p>
+
+<h2>Reworked for Zen 4</h2>
+<p>The Ryzen ran the AVX2 code at 3.2 instructions per cycle with about ten branch mispredictions per solve, so the rework cut instructions and dependent loads. Each step below was measured against the one before, interleaved, best of several runs of 1001 to 3001 solves on core 4 (cycles from perf counters; other jobs shared the machine, so differences under 1% are noise).</p>
+<table class="t">
+<tr><th>Change</th><th>Instructions used</th><th class="num">kcycles</th></tr>
+<tr><td>Room search: <code>valignd</code> for the row shifts, two <code>vpternlogd</code> per register, only later doors, no search from door 3</td><td><code>valignd</code>, <code>vpternlogd</code></td><td class="num">240 → 209</td></tr>
+<tr><td>Peeling rule as <code>vpternlogd</code>, alive bitmaps held in <code>ymm16</code>–<code>27</code></td><td><code>vpternlogd</code>, EVEX registers</td><td class="num">209 → 191</td></tr>
+<tr><td>Junction search only forward, from a table of (junction, cell across) per cell door</td><td>scalar</td><td class="num">191 → 175</td></tr>
+<tr><td>Depth-first walk keeping its path; routes copied from it, pair routes from two root routes (no parent chains)</td><td><code>vpcmpneqw</code> into a mask for the common prefix</td><td class="num">175 → 161</td></tr>
+<tr><td>Flat level program; patterns from two mask compares</td><td><code>vpcmpneqq</code>, <code>kunpckbw</code></td><td class="num">161 → 151</td></tr>
+<tr><td>Pair bitmaps by a 64-entry byte lookup and a test per bit, alive bytes by masked adds, outer-wall check on the registers</td><td><code>vpermi2b</code>, <code>vptestmb</code>, <code>kmovd</code> to memory, masked <code>vpaddb</code></td><td class="num">151 → 146</td></tr>
+<tr><td>Exit table per (cell, door): group by door, AND alive, minus the entry door, interleaved</td><td><code>vpermi2b</code> (ymm and zmm), <code>vpternlogd</code> with a broadcast</td><td class="num">147 → 139</td></tr>
+<tr><td>Fill list instead of a record per unrouted pair</td><td></td><td class="num">139 → 135</td></tr>
+<tr><td>Names to indices by one 128-byte lookup per 64 cells; junction tables 4 cells per <code>zmm</code> instead of three scalar passes</td><td><code>vpermi2b</code> zmm, <code>vpmovb2m</code>, masked <code>vpord</code></td><td class="num">135 → 125</td></tr>
+<tr><td>Interleaved rows in the room search (2 <code>valignd</code> a step instead of 6), left shift as <code>vpaddd</code></td><td><code>valignd</code>, <code>vpaddd</code></td><td class="num">125 → 120</td></tr>
+<tr><td>Peeling loads each pair bitmap once per slice; emptiness and fixpoint tested every other step and round</td><td></td><td class="num">120 → 116</td></tr>
+<tr><td>Corridor step as one load and an add (the first-exit table)</td><td><code>vpshufb</code></td><td class="num">116 → 113</td></tr>
+<tr><td>Peeling: the last use of each X and P register overwrites it (39 ops a slice)</td><td></td><td class="num">113 → 112</td></tr>
+<tr><td>Room searches stop at the last later door of a known component</td><td><code>bts</code>, <code>shrx</code>, <code>popcnt</code></td><td class="num">112 → 109</td></tr>
+<tr><td>Rows with nothing alive skip the exit table build</td><td><code>kortestd</code></td><td class="num">109 → 108</td></tr>
+</table>
+
+<h2>What did not work</h2>
+<ul>
+<li><strong>A next-junction table.</strong> For every (cell, door), the junction and far side of its first exit, so a corridor step is one dependent load: built with <code>vpermb</code> and <code>vpermilps</code> over <code>zmm</code>, it cut the walks from 27 700 to 20 400 cycles, but building it for every cell of every room type cost 15 000: 116 000 → 124 000 cycles in all. Reverted; the byte table of the first exit's offset (one <code>vpshufb</code> per 64 entries) keeps most of the gain for almost no build cost.</li>
+<li><strong>Carrying the corridor's next junction in a register</strong> instead of the breadth-first queue: 174 900 vs 174 500 cycles. Zen 4 forwards the queue store to the load quickly enough.</li>
+<li><strong>Other level loops.</strong> Four crossing offsets per qword load, split with shifts: 114 300 vs 112 000 cycles. Four add chains instead of two: 112 400 vs 112 000.</li>
+<li><strong>Merging ORs into <code>vpternlogd</code> is not free throughput.</strong> A microbenchmark on this core: <code>vpternlogd</code>, <code>vpand</code> and <code>vpaddd</code> all issue 4 per cycle; <code>valignd</code> and <code>vpsrld</code> 2 per cycle; a <code>vpternlogd</code> with a memory operand 2 per cycle. The ternary logic saves front-end slots, not ALU time, and the peeling loop was held back by its 54 loads a round until the pair bitmaps moved into registers.</li>
+<li><strong>Not tried:</strong> sharing route segments between the pairs of one room type (the three routes of a three-door tree use each segment twice), which would cut the 2150 adds a level to about 1250, an estimated 4%.</li>
+</ul>
 
 <h2>Why it is fast</h2>
 <ul>
 <li><strong>Never build the grid.</strong> 6·10<sup>12</sup> cells on a side is a number, not a data structure. A block is the 4 × 4 table of its door distances, and the whole workshop is nine applications of one recurrence to 36 such tables.</li>
 <li><strong>Routes, not searches.</strong> In a tree the shortest path is the only path. Finding it once per room type turns each level from 50 Dijkstra runs into 2150 adds.</li>
-<li><strong>Peel before you walk.</strong> A leaf-stripping round over the whole 19 × 19 grid is 250 vector instructions and removes every dead end one cell deep; 20 rounds remove 85% of the maze before any scalar code looks at a junction.</li>
+<li><strong>Peel before you walk.</strong> A leaf-stripping round over the whole 19 × 19 grid is about 130 instructions, nearly all <code>vpternlogd</code> on registers, and removes every dead end one cell deep; 20 rounds remove 85% of the maze before any scalar code looks at a junction.</li>
 <li><strong>Check the model, don't trust it.</strong> The two structural assumptions, four live doors per block and no cycles, are verified from the same bitmaps and the same search that build the routes, at no extra cost.</li>
-<li><strong>Rooms are bitmaps too.</strong> Level 0 is 144 breadth-first searches over 19 × 19 rooms, each a dozen or so steps of a few dozen vector instructions on three <code>ymm</code> registers.</li>
-<li><strong>A 64-entry table is four <code>vpshufb</code>.</strong> Room names become indices, and indices become door-pair bytes, with four 16-byte tables selected by the two high bits of the index and three <code>vpblendvb</code>.</li>
+<li><strong>Rooms are bitmaps too.</strong> Level 0 is at most 108 breadth-first searches over 19 × 19 rooms, each a dozen or so steps of about 25 vector instructions on three <code>ymm</code> registers, and fewer when a door's component is already known.</li>
+<li><strong>A 64-entry table is one <code>vpermi2b</code>.</strong> Room indices become door-pair bytes and per-door groups with one two-register byte lookup each, and room names become indices with one 128-byte lookup over two <code>zmm</code> registers, 64 cells at a time.</li>
 </ul>
 
-<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+<footer>Solutions written by Claude via Claude Code; benchmarked on an AMD Ryzen 7 255 (Zen 4). <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
 </main>
 
 <script src="anim.js"></script>
@@ -183,8 +217,9 @@ const jn = (n, r, c, a) => [r * n + c, (r + 1) * n + c, n * (n + 1) + r * (n + 1
 const terminals = n => { const h = n >> 1; return [h, n * n + h, n * (n + 1) + h * (n + 1), n * (n + 1) + h * (n + 1) + n]; };
 
 // Routes between the middle doors of one room type's block, from the peeled grid.
-// A breadth-first search over the alive junctions; each hop crosses one cell from the
-// door it entered to another door of the same group.  Returns {pairIndex: {cells, k}}.
+// A breadth-first search over the alive junctions (the assembly walks depth first; in a
+// tree the paths are the same); each hop crosses one cell from the door it entered to
+// another door of the same group.  Returns {pairIndex: {cells, k}}.
 function routes(rec, gmOf, A, n) {
   const term = terminals(n), out = {};
   const cellsOf = {};   // junction -> [[r, c, a]]
@@ -256,35 +291,34 @@ const doorWord = ['top', 'bottom', 'left', 'right'];
 // ---------------------------------------------------------------- anim 1: one room, bit-parallel
 (function () {
   const CODE = [
-    "# one step: neighbours of the frontier (ymm0-2), new cells only",
-    "        vpslld  ymm12, ymm0, 1          # the cell to the right",
+    "# one step: register j lane i holds row 3i + j; R0 shown, R1 and R2 alike",
+    "        valignd ymm14, ymm2, ymm16, 7   # above R0: R2 one lane down",
+    "        valignd ymm11, ymm16, ymm0, 1   # below R2: R0 one lane up",
+    "        vpaddd  ymm8, ymm0, ymm0        # the cell to the right",
     "        vpsrld  ymm15, ymm0, 1          # and to the left",
-    "        vpor    ymm12, ymm12, ymm15",
-    "        vpermd  ymm8, ymm6, ymm0        # row r <- row r-1",
-    "        vpand   ymm11, ymm8, [not_lane0] # nothing above row 0",
-    "        vpor    ymm12, ymm12, ymm11",
-    "        vpermd  ymm8, ymm7, ymm0        # row r <- row r+1",
-    "        vpblendd ymm11, ymm8, ymm9, 0x80 # lane 7 from the next register",
-    "        vpor    ymm12, ymm12, ymm11",
-    "        vpand   ymm12, ymm12, [rsi]     # floor only",
-    "        vpandn  ymm12, ymm3, ymm12      # not yet visited",
-    "        vptest  ymm15, ymm15",
+    "        vpternlogd ymm8, ymm15, ymm14, 0xFE  # OR of three",
+    "        vpternlogd ymm8, ymm1, ymm3, 0xA8    # (A | below) & unvisited floor",
+    "        ...                             # R1, R2: rows above/below are R0/R2",
+    "        vpandn  ymm3, ymm8, ymm3        # unvisited &= ~new",
+    "        vpternlogd ymm14, ymm8, ymm9, 0xFE   # anything new? (every 2nd step)",
+    "        vpor    ymm14, ymm14, ymm10",
+    "        vptest  ymm14, ymm14",
     "        jz      .Lbfs_done              # nothing new: the rest is unreachable",
     "        inc     ebp                     # one more step",
-    "        vpor    ymm3, ymm3, ymm12       # visited |= new",
-    "        vmovdqa ymm0, ymm12             # frontier = new",
-    "# a door among the new cells?  (rare)",
-    "        vpand   ymm15, ymm12, [rdi]     # the other three doors' bits",
+    "# a later door among the new cells?  (rare)",
+    "        vpand   ymm15, ymm8, [rdi]",
+    "        vpternlogd ymm15, ymm9, [rdi + 32], 0xF8",
+    "        vpternlogd ymm15, ymm10, [rdi + 64], 0xF8",
     "        vptest  ymm15, ymm15",
-    "        jz      .Lbfs_step",
-    "        mov     [rcx + rdx*8], rbp      # D[a][b] = steps",
+    "        jz      1f",
+    "        call    bfs_found               # D[a][b] = D[b][a] = steps",
   ];
-  const mun = rooms.T.mun, cells = doorCells(n), src = L;
+  const mun = rooms.T.mun, cells = doorCells(n), src = T;
   const { row, trace } = roomBFS(mun, src), table = roomTable(mun);
   const X0 = 24, Y0 = 28, W = 28, G = 2, BX = 215, TX = 470;
   const bits = set => [...Array(n)].map((_, r) => [...Array(n)].map((_, c) => set.has(r * n + c) ? '1' : '0').reverse().join(''));
   function setup(ctx) {
-    ctx.text(ctx.p, X0, Y0 - 10, 'room T, from its left door', 'lbl b');
+    ctx.text(ctx.p, X0, Y0 - 10, 'room T, from its top door', 'lbl b');
     ctx.text(ctx.p, BX, Y0 - 10, 'frontier F', 'lbl b');
     ctx.text(ctx.p, BX + 80, Y0 - 10, 'visited V', 'lbl b');
     ctx.text(ctx.p, BX + 160, Y0 - 10, 'floor', 'lbl b');
@@ -311,14 +345,14 @@ const doorWord = ['top', 'bottom', 'left', 'right'];
       ctx.state.tab[src].set(b, b === src ? '0' : found ? String(row[b]) : '', b === src ? 'dim' : found ? (t.found.includes(b) ? 'hot' : 'res') : '');
     }
   }
-  const steps = [{ cap: `<b>The left door is the start.</b> Its cell is the frontier F and the visited set V; the room's floor is one dword of bits per row (shown reversed, column 0 on the right). The source door's row of the table is being filled.`, lines: [], draw(ctx) { paint(ctx, 0); } }];
+  const steps = [{ cap: `<b>The top door is the start.</b> Its cell is the frontier F and the visited set V; the room's floor is one dword of bits per row (shown reversed, column 0 on the right). The source door's row of the table is being filled.`, lines: [], draw(ctx) { paint(ctx, 0); } }];
   for (let k = 1; k < trace.length; k++) {
     const t = trace[k];
-    const what = t.found.length ? ` <b>${t.found.map(b => `the ${doorWord[b]} door`).join(' and ')} ${t.found.length > 1 ? 'enter' : 'enters'} the frontier: ${t.found.map(b => `D[L][${DOOR[b]}] = ${k}`).join(', ')}.</b>` : '';
-    steps.push({ cap: `<b>Step ${k}.</b> F is shifted left and right within each row and rotated up and down a lane, ANDed with the floor and with NOT V: ${t.front.length} new cell${t.front.length === 1 ? '' : 's'}. V grows by them; they become F.${what}${k === trace.length - 1 ? ' All three other doors are found, so the search stops.' : ''}`,
-      lines: t.found.length ? [18, 19, 20, 21] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], draw(ctx) { paint(ctx, k); } });
+    const what = t.found.length ? ` <b>${t.found.map(b => `the ${doorWord[b]} door`).join(' and ')} ${t.found.length > 1 ? 'enter' : 'enters'} the frontier: ${t.found.map(b => `D[T][${DOOR[b]}] = ${k}`).join(', ')}.</b>` : '';
+    steps.push({ cap: `<b>Step ${k}.</b> F is shifted left and right within each row and moved a row up and down (mostly the same lane of the next register, a <code>valignd</code> at the ends), ANDed with the floor and with NOT V: ${t.front.length} new cell${t.front.length === 1 ? '' : 's'}. V grows by them; they become F.${what}${k === trace.length - 1 ? ' All three other doors are found, so the search stops.' : ''}`,
+      lines: t.found.length ? [14, 15, 16, 17, 18, 19, 20] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], draw(ctx) { paint(ctx, k); } });
   }
-  steps.push({ cap: `<b>Four searches per room give its table.</b> Room T connects every door to every other (left to right in 6 steps, around the wall in the middle). Room t connects only left–bottom and top–right, room 2 only left–top and right–bottom, and in room 9 the left and bottom doors are dead ends: only top–right connects. Those tables are level 0.`, lines: [],
+  steps.push({ cap: `<b>At most three searches per room give its table.</b> The search from the top door fills T's row and column. The one from the bottom door looks only for the left and right doors; the left door's only for the right; the right door needs none, the table being symmetric. A door some earlier search reached is in a known component, so its search stops at the last later door of it. Room T connects every door to every other (left to right in 6 steps, around the wall in the middle). Room t connects only left–bottom and top–right, room 2 only left–top and right–bottom, and in room 9 the left and bottom doors are dead ends: only top–right connects. Those tables are level 0.`, lines: [],
     draw(ctx) {
       paint(ctx, trace.length - 1);
       for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) ctx.state.tab[a].set(b, fmt(table[a][b]), a === b ? 'dim' : table[a][b] < INF ? 'res' : '');
@@ -330,52 +364,42 @@ const doorWord = ['top', 'bottom', 'left', 'right'];
 // ---------------------------------------------------------------- anim 2: T's diagram, peeled to its route
 (function () {
   const CODE = [
-    "# one round of peeling, one register slice (8 rows); X_a: door a alive on an",
-    "# alive junction; Q_ab: both of a connected pair alive; keep_a: some pair",
-    "# inside a's group alive",
-    "        vpermd  ymm0, ymm6, [PL_AB + j*32]   # bottom doors of the row above",
-    "        vpor    ymm0, ymm0, [CP_ROW0]        # nothing above row 0: alive",
-    "        vpand   ymm8, ymm0, [PL_AT + j*32]   # X_T",
-    "        vmovdqa ymm0, [PL_AR + j*32]         # right doors of the column left",
-    "        vpslld  ymm0, ymm0, 1",
-    "        vpor    ymm0, ymm0, [CP_COL0 + j*32]",
-    "        vpand   ymm10, ymm0, [PL_AL + j*32]  # X_L",
-    "        vpand   ymm0, ymm8, ymm9",
-    "        vpand   ymm0, ymm0, [PL_TB + j*32]   # Q_TB",
-    "        vpand   ymm1, ymm8, ymm10",
-    "        vpand   ymm1, ymm1, [PL_TL + j*32]   # Q_TL",
-    "        # keep_T = Q_TB | Q_TL | Q_TR | P_TB & (Q_BL | Q_BR) | P_TL & Q_LR",
-    "        vpor    ymm12, ymm0, ymm1",
-    "        vpor    ymm12, ymm12, ymm2",
-    "        vpor    ymm13, ymm3, ymm4",
-    "        vpand   ymm13, ymm13, [PL_TB + j*32]",
-    "        vpor    ymm12, ymm12, ymm13",
-    "        vpand   ymm13, ymm5, [PL_TL + j*32]",
-    "        vpor    ymm12, ymm12, ymm13",
-    "        vmovdqa ymm13, [PL_AT + j*32]",
-    "        vpandn  ymm15, ymm12, ymm13          # removed this round",
-    "        vpor    ymm14, ymm14, ymm15",
-    "        vpand   ymm13, ymm13, ymm12",
-    "        vmovdqa [PL_AT + j*32], ymm13",
-    "        ...",
+    "# one round of peeling, one register slice (8 rows), alive bitmaps in ymm16-27;",
+    "# X_a: door a alive on an alive junction; Q_ab: both of a connected pair",
+    "# X-alive; keep_a: some pair inside a's group X-alive",
+    "        valignd ymm8, ymm19, ymm28, 7        # bottom doors of the row above",
+    "        vpternlogd ymm8, ymm16, [CP_ROW0], 0xC8  # X_T = AT & (that | row 0)",
+    "        vpslld  ymm10, ymm25, 1              # right doors of the column left",
+    "        vpternlogd ymm10, ymm22, ymm29, 0xC8 # X_L = AL & (that | column 0)",
+    "        vmovdqa ymm0, ymm6                   # P_TB",
+    "        vpternlogd ymm0, ymm8, ymm9, 0x80    # Q_TB = P_TB & X_T & X_B",
+    "        vpternlogd ymm8, ymm11, ymm12, 0x80  # Q_TR (the last use of X_T)",
+    "        # keep_T = P_TB & (Q_BL | Q_BR) | Q_TB | Q_TL | P_TL & Q_LR | Q_TR",
+    "        vmovdqa ymm2, ymm6",
+    "        vpternlogd ymm2, ymm3, ymm9, 0xE0    # A & (B | C)",
+    "        vpternlogd ymm2, ymm0, ymm1, 0xFE    # A | B | C",
+    "        vpternlogd ymm2, ymm10, ymm7, 0xF8   # A | B & C",
+    "        vmovdqa64 ymm11, ymm16               # (testing rounds only)",
+    "        vpternlogd ymm16, ymm2, ymm8, 0xE0   # AT &= keep_T",
+    "        vpternlogd ymm14, ymm11, ymm16, 0xF6 # removed |= old ^ new",
+    "        ...                                  # keep_B, keep_L, keep_R; slices 1, 2",
     "        vptest  ymm14, ymm14",
     "        jnz     .Lpeel                       # until a round removes nothing",
     "",
-    "# the search over what survived: one door of a cell",
-    "        movzx   eax, byte ptr [GM + rax]     # the doors it is connected to",
-    "        and     al, [ALIVE + rcx]            # that survived the peeling",
-    "        btr     eax, esi",
-    "2:      tzcnt   esi, eax                     # exit door b",
-    "        movzx   ebp, word ptr [CELLJ + rbp*2] # junction y",
+    "# the walk over what survived, depth first, one cell per trip",
+    "        movsx   ebp, byte ptr [FIRSTF + r11] # first exit's far side - cell*4",
+    "        movzx   eax, byte ptr [EXITS + r11]  # the alive doors it leads on to",
+    "        lea     r11d, [rbp + r9]             # next (cell, door): a load and an add",
+    "        tzcnt   esi, eax                     # exit door b",
+    "        jc      .Ldfs_up                     # dead end: back to the last branch",
+    "        mov     ecx, [CJN + rbp*4]           # junction y, off the chain",
     "        cmp     [VIS + rbp*2], bx",
-    "        jne     3f",
-    "        cmp     bp, [PAR + rdi*2]            # our parent",
-    "        je      4f",
-    "        cmp     [PC + rbp*2], cx             # or reached through this same cell",
-    "        je      4f",
-    "        mov     eax, 6                       # neither: a cycle",
-    "3:      mov     [PAR + rbp*2], di",
-    "        mov     [ERC + rbp*2], dx            # type*16 + in*4 + out",
+    "        je      .Lts_cycle                   # seen before: a cycle, error 6",
+    "        mov     [VIS + rbp*2], bx",
+    "        add     esi, edx                     # type*16 + in*4 + out",
+    "        mov     [PATH + r10*2], si           # the crossing on the path",
+    "        cmp     r11d, NONE",
+    "        je      .Ldfs_door                   # a middle door: PATH is its route",
   ];
   const topo0 = pipeline(EX, 0).topo.T, rounds = topo0.peel.rounds, gmOf = topo0.gmOf, rec = rooms.T.rec;
   const route = topo0.routes[5];     // L–R
@@ -411,41 +435,42 @@ const doorWord = ['top', 'bottom', 'left', 'right'];
   for (let k = 1; k < rounds.length; k++) {
     const removed = count(rounds[k - 1]) - count(rounds[k]);
     steps.push({ cap: `<b>Round ${k}: ${removed} door incidence${removed === 1 ? '' : 's'} removed</b> (red): groups with fewer than two doors on alive junctions. Room 9's cells lose their top–right pair as soon as either neighbour is dead; corridors of t and 2 die from their ends inward, one cell per round. In the assembly a round is one pass over three register slices of ten bitmaps.`,
-      lines: [...Array(26)].map((_, i) => i + 4), draw(ctx) { board(ctx, rounds[k], rounds[k - 1]); side(ctx, [{ text: `round ${k}`, cls: 'lbl b' }, { text: `${count(rounds[k])} alive` }]); } });
+      lines: [...Array(18)].map((_, i) => i + 3), draw(ctx) { board(ctx, rounds[k], rounds[k - 1]); side(ctx, [{ text: `round ${k}`, cls: 'lbl b' }, { text: `${count(rounds[k])} alive` }]); } });
   }
   const last = rounds[rounds.length - 1];
   steps.push({ cap: `<b>Stable after ${rounds.length - 1} rounds.</b> What is left is exactly the path from the left middle door to the right middle door. The top and bottom middle doors are dead, as is every other door on the outer wall: this block has two live doors, and from the next level up room T is a two-door room. Had a door elsewhere on the wall survived, the four-door model would not hold and the solve would stop with error 5.`,
-    lines: [29, 30], draw(ctx) { board(ctx, last); side(ctx, [{ text: 'survivors: the L–R path', cls: 'lbl b' }, { text: `${count(last)} alive incidences, ${route.cells.length} cells` }, { text: 'T and B middle doors: dead' }, { text: 'other outer-wall doors: dead ✓' }]); } });
+    lines: [19, 20], draw(ctx) { board(ctx, last); side(ctx, [{ text: 'survivors: the L–R path', cls: 'lbl b' }, { text: `${count(last)} alive incidences, ${route.cells.length} cells` }, { text: 'T and B middle doors: dead' }, { text: 'other outer-wall doors: dead ✓' }]); } });
   const terms = route.cells.map(e => `${e.Y}[${DOOR[e.a]}${DOOR[e.b]}] = ${D0[e.Y][e.a][e.b]}`);
   const total = route.cells.reduce((s, e) => s + D0[e.Y][e.a][e.b], 0);
-  steps.push({ cap: `<b>The route.</b> A breadth-first search from the left door over the surviving junctions reaches the right door through ${route.cells.length} cells, recording for each the room and the doors in and out. Level 1's left–right distance for T is the sum of those level-0 entries plus ${route.k} junction steps: ${total} + ${route.k} = <b>${total + route.k}</b>, the example's answer for the 25 × 25 map. The same list is reused at every level with the next level's tables.`,
-    lines: [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45], draw(ctx) { board(ctx, last, null, route.cells); side(ctx, [{ text: 'crossings, left to right:', cls: 'lbl b' }, ...terms.map(t => ({ text: t, cls: 'lbl m', size: 10.5 })), { text: `+ ${route.k} junctions = ${total + route.k}`, cls: 'note hot' }]); } });
+  steps.push({ cap: `<b>The route.</b> A depth-first walk from the left door over the surviving junctions reaches the right door through ${route.cells.length} cells, keeping on its path the room and the doors in and out of each; at the right door that path is the route. Level 1's left–right distance for T is the sum of those level-0 entries plus ${route.k} junction steps: ${total} + ${route.k} = <b>${total + route.k}</b>, the example's answer for the 25 × 25 map. The same list is reused at every level with the next level's tables.`,
+    lines: [...Array(14)].map((_, i) => i + 22), draw(ctx) { board(ctx, last, null, route.cells); side(ctx, [{ text: 'crossings, left to right:', cls: 'lbl b' }, ...terms.map(t => ({ text: t, cls: 'lbl m', size: 10.5 })), { text: `+ ${route.k} junctions = ${total + route.k}`, cls: 'note hot' }]); } });
   Anim('a2', { vb: '0 0 760 365', code: CODE, setup() {}, steps, ms: 2600 });
 })();
 
 // ---------------------------------------------------------------- anim 3: the levels
 (function () {
   const CODE = [
-    "# one level, one room type, one door pair: the sum along its route",
-    "        mov     edx, [r8 + R_CNT]",
-    "        mov     rax, [r8 + R_CONST]     # crossings - 1, or INF for no route",
-    "        mov     r9d, [r8 + R_OFF]",
-    "        lea     r9, [r14 + RPOOL + r9*2]",
-    "1:      movzx   r11d, word ptr [r9]     # two sub-block crossings per iteration",
-    "        add     rax, [rsi + r11*8]",
-    "        movzx   r11d, word ptr [r9 + 2]",
-    "        add     r10, [rsi + r11*8]",
-    "        add     r9, 4",
-    "        dec     ebx",
+    "# one level: the program, a record per routed (room type, door pair)",
+    "        movzx   edx, word ptr [r9]      # groups of four crossings",
+    "        movzx   r12d, word ptr [r9 + 2] # offset of D[a][b]",
+    "        movzx   r13d, word ptr [r9 + 4] # and of D[b][a]",
+    "        mov     rax, [r9 + 8]           # crossings - 1",
+    "        add     r9, 16",
+    "1:      movzx   ecx, word ptr [r9]      # byte offsets into the level below",
+    "        add     rax, [rsi + rcx]",
+    "        movzx   ebx, word ptr [r9 + 2]",
+    "        add     r8, [rsi + rbx]         # two add chains",
+    "        ...                             # four per trip, padded with a 0 entry",
+    "        dec     edx",
     "        jnz     1b",
-    "        add     rax, r10",
-    "        mov     [rdi + r11*8], rax      # D[a][b] and D[b][a]",
+    "        add     rax, r8",
+    "        mov     [rdi + r12], rax        # D[a][b] and D[b][a]",
     "",
     "# after the level: did any room's connectivity change?",
-    "        vpcmpeqq ymm0, ymm7, [rdx]      # == INF, row by row",
-    "        vmovmskpd eax, ymm0",
-    "        not     eax",
-    "        and     eax, 0xFFFF             # the finite entries",
+    "        vpcmpneqq k1, zmm7, [rdx]       # the finite entries: 16 qwords,",
+    "        vpcmpneqq k2, zmm7, [rdx + 64]  # two compares into masks",
+    "        kunpckbw k1, k2, k1",
+    "        kmovw   eax, k1",
     "        cmp     [r14 + PAT + rcx*2], ax",
     "        je      2f",
     "        mov     r8d, 1                  # rebuild the routes",
@@ -470,7 +495,7 @@ const doorWord = ['top', 'bottom', 'left', 'right'];
     if (rec.rebuilt) cap += ` <b>T's pattern changed</b>: its diagram connects only L–R, where the room connected everything, so the routes are rebuilt from the new pattern before level ${k + 1} (t and 2 keep their corridors, which cross no T).`;
     else if (k === 2) cap += ' The pattern is the same as at level 1, so the routes stay; from here on each level is 2150 adds on the puzzle input, 27 here.';
     if (k === 9) cap += ' For the puzzle input the same nine levels over 36 room types give 809 333 875 420 282.';
-    steps.push({ cap, lines: rec.rebuilt ? [16, 17, 18, 19, 20, 21, 22] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+    steps.push({ cap, lines: rec.rebuilt ? [16, 17, 18, 19, 20, 21, 22, 23] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
       draw(ctx) {
         const up = table(ctx, YA + 14, prevD, `level ${k - 1}`);
         names.forEach(nm => PAIRS.forEach(([a, b], i) => up[nm].set(i, null, used.has(`${nm}${a}${b}`) ? 'hot' : 'dim')));

@@ -1,4 +1,4 @@
-# Day 3 -- AVX2 assembly solution.
+# Day 3 -- AVX-512 assembly solution (Zen 4).
 #   make            builds ./day03 (driver), libday03.a and libday03.so
 #   make test       runs the 16 example grids
 # The solution unit is day03_solve.c + day03_simd.S with the API in day03.h.

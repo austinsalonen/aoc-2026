@@ -2,7 +2,7 @@ day     = 12
 input   = day12.in
 shared  = libday12.so
 python  = day12.py
-requires = x86-64 with AVX2, BMI1, BMI2, POPCNT
+requires = x86-64 with AVX-512 F, BW, VL, VBMI (Zen 4 or later), BMI1, BMI2, POPCNT
 # The final day has a single question; both solutions report part 2 as 0.
 answer1 = 809333875420282
 answer2 = 0

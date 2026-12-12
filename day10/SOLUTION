@@ -4,3 +4,4 @@ shared  = libday10.so
 python  = day10.py
 answer1 = 38725779456
 answer2 = 1069376000
+requires = x86-64 with AVX2, AVX-512 F/BW/DQ/VL/VBMI, BMI1, BMI2, POPCNT

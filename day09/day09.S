@@ -1,4 +1,5 @@
-# day09.S -- AoC 2026 day 9 "Peaceful Parlor", x86-64 AVX2 + BMI1/BMI2/POPCNT, no libc.
+# day09.S -- AoC 2026 day 9 "Peaceful Parlor", x86-64 AVX2 + AVX-512 (F/BW/VL/VBMI/VNNI)
+# + BMI1/BMI2/POPCNT, no libc.  Tuned for the AMD Ryzen 7 255 (Zen 4).
 #
 # Exports the aoc.h contract: day09_load / day09_solve / day09_free.
 #
@@ -29,30 +30,31 @@
 # Part 1 is the degree rule alone, and it runs as vector sweeps: a 32-cell chunk gathers
 # the bits its neighbours have decided (the cell below's up edge is its own down edge,
 # so take that cell's bits 0 and 4 shifted up two, and so on for the other three sides;
-# holes and the border are 0xf0 and need no special case), then applies the rule with
-# nibble arithmetic (vpshufb popcounts, compares against 2, masks).  Rows are swept
-# red-black (odd rows, then even) a chunk column at a time, so that no load reads a
-# store from the previous few iterations, and a chunk whose cells are all decided is
-# skipped from then on.  Most of the board settles in the first two sweeps; when a sweep
-# changes fewer than 256 cells, one last pass over every chunk (which also catches any
-# contradiction) seeds a worklist with the few remaining deductions, where deciding an
-# edge pushes the other cell if the rule then has something to say about it.  Score
+# holes and the border are 0xf0 and need no special case; vpternlogd bit-selects let
+# two neighbours share one shift), then applies the rule as two vpermb lookups (ON
+# nibble -> OFF bits to add, OFF nibble -> ON bits to add; 0xff for a contradiction,
+# which then persists as overlapping bits).  Rows are swept red-black (odd rows, then
+# even) a chunk column at a time, so that no load reads a store from the previous few
+# iterations.  Most of the board settles in the first two sweeps; when a sweep changes
+# fewer than 600 cells, one last pass over every chunk (which also catches any
+# contradiction) queues the few remaining deductions on a FIFO worklist, where deciding
+# an edge queues the other cell if the rule then has something to say about it.  Score
 # (part 1).
 #
 # Part 2 needs the chains: a walk from every cell with one live edge to the other end
-# fills other[], five chains at a time so that their dependent loads overlap (a step is
-# 2 cell + sum[ON nibble] - previous cell, with a 16-entry table of the summed edge
-# steps), and the live edges it visits must account for every ON bit on the board (a
-# cycle closed early is a contradiction, a cycle of all N cells is the answer).
-# Then the single-loop rule joins in: check the two ends of every chain, drain the
+# fills other[], six chains at a time so that their dependent loads overlap.  A step is
+# next = steps[cur] - prev, with steps[c] = 2 c + (the summed index steps of c's live
+# edges) mod 2^16 built by the scan that finds the ends.  The live edges it visits must
+# account for every ON bit on the board (a cycle closed early is a contradiction, a
+# cycle of all N cells is the answer).  The walk also keeps the chains whose two ends
+# are adjacent.  Then the single-loop rule joins in: check those ends, drain the
 # worklist (now also maintaining other[] and live).  Both examples and the puzzle input
 # close here with nothing left to guess.  If anything were still undecided, the first
 # unknown edge in row-major order is guessed ON with a snapshot of the cells and other[]
 # arrays; a contradiction restores the snapshot and takes the edge OFF (depth <= 32).
 # Score (part 2).
-# Scoring is one AVX2 pass: a vpshufb turns the ON nibble into the piece's time,
-# vpmaddwd against the column, the row and 1 accumulates the three sums whose
-# combination T + R + 1000 C is the answer.
+# Scoring is one pass: a vpermb turns the ON nibble into the piece's time, and two
+# vpdpbusd accumulate t (1 + row) and t col, combined as A + 1000 C.
 #
 # Handle layout (one anonymous mmap, page aligned, zero filled, prefaulted):
 #   [0]        n         qword, bytes of text
@@ -62,17 +64,18 @@
 #   [28]       ncells    dword, non-'#' cells: the number of edges of the loop
 #   [32]       phase     dword, 0 while the single-loop rule is off
 #   [36]       depth     dword, snapshots taken
-#   [48]       delta     4 dwords, the cell index step up, right, down, left
-#   [64]       sum       16 dwords, ON nibble -> the sum of the steps of its edges
+#   [48]       delta     8 dwords, the cell index step up, right, down, left, twice
+#                        (indexed by an ON or an OFF bit)
+#   [0x400]    dtab      the degree table (.Ltable), 256 bytes
 #   [0x1000]   cells     256 x 256 bytes, cell (r, c) of the input at (r+1)*256 + c+1
 #   [0x11000]  other     65536 x u16, the other end of the chain ending here
-#   [0x31000]  work      u16 stack of cells to look at
+#   [0x31000]  work      u16 FIFO queue of cells to look at
 #   [0x131000] meta      per snapshot: dword live, u16 cell, byte bit of the guess
-#   [0x131400] settled   one byte per (row, chunk column): every cell there is decided
-#   [0x132000] visit     one bit per cell: chain end already taken or reached by the walk
+#   [0x132000] pairs     up to 1024 x (dword, dword): chains whose two ends are adjacent
 #   [0x134000] ends      u16 list of the cells with one live edge after part 1
-#   [0x154000] snap      32 x (cells, other) snapshots
-#   [0x754000] text      n bytes of input, followed by >= 64 zero bytes
+#   [0x154000] steps     65536 x u16, steps[c] = 2 c + sum[ON nibble of c] (mod 2^16)
+#   [0x175000] snap      32 x (cells, other) snapshots
+#   [0x775000] text      n bytes of input, followed by >= 64 zero bytes
 #
 # Error codes from solve: 1 a bad character or shape (W or H 0 or over 254, ragged
 #   lines), 2 no single loop fits (a contradiction with nothing left to backtrack),
@@ -87,122 +90,103 @@
         .set    H_PHASE,    32
         .set    H_DEPTH,    36
         .set    H_DELTA,    48
-        .set    H_SUM,      64
+        .set    DTAB,       0x400
         .set    CELLS,      0x1000
         .set    OTHER,      0x11000
         .set    WORK,       0x31000
         .set    META,       0x131000
-        .set    SETTLED,    0x131400
-        .set    VISIT,      0x132000
+        .set    PAIRS,      0x132000
+        .set    MAXPAIRS,   1024
         .set    ENDS,       0x134000
-        .set    SNAP,       0x154000
+        .set    STEPS,      0x154000
+        .set    SNAP,       0x175000
         .set    SNAP_SIZE,  0x30000             # cells (64K) + other (128K)
         .set    MAXDEPTH,   32
-        .set    THRESH,     256                 # cells changed per sweep below which the
+        .set    PARK_A,     0                   # two border corner cells, never walked
+        .set    PARK_B,     1
+        .set    NSLOTS,     6                   # chains walked at once
+        .set    THRESH,     600                 # cells changed per sweep below which the
                                                 #   worklist takes over
         .set    TEXT,       SNAP + MAXDEPTH * SNAP_SIZE
 
         .intel_syntax noprefix
 
-# RULE p: ymm0 = the 32 cells at p, ymm1 = the same with the bits their neighbours have
-# decided gathered in, ymm2 = the bits the degree rule adds to ymm1; contradictions
-# (not in holes) are OR-ed into ymm7.  Uses ymm3-6; constants in ymm8-15 as set up for
-# the sweeps.
-        .macro  RULE p
-        vmovdqu ymm0, [\p]
-        vmovdqu ymm1, [\p + 256]               # below: its up bits 0,4 -> our down 2,6
-        vpand   ymm1, ymm1, ymm12
-        vpsllw  ymm1, ymm1, 2
-        vmovdqu ymm3, [\p - 256]               # above: its down bits 2,6 -> our up 0,4
-        vpand   ymm3, ymm3, ymm11
-        vpsrlw  ymm3, ymm3, 2
-        vpor    ymm1, ymm1, ymm3
-        vmovdqu ymm3, [\p + 1]                 # right: its left bits 3,7 -> our right 1,5
-        vpand   ymm3, ymm3, ymm10
-        vpsrlw  ymm3, ymm3, 2
-        vpor    ymm1, ymm1, ymm3
-        vmovdqu ymm3, [\p - 1]                 # left: its right bits 1,5 -> our left 3,7
-        vpand   ymm3, ymm3, ymm9
-        vpsllw  ymm3, ymm3, 2
-        vpor    ymm1, ymm1, ymm3
-        vpor    ymm1, ymm1, ymm0
-        vpand   ymm3, ymm1, ymm14               # ON nibble
-        vpsrlw  ymm4, ymm1, 4
-        vpand   ymm4, ymm4, ymm14               # OFF nibble
-        vpand   ymm5, ymm3, ymm4                # an edge both ON and OFF
-        vpor    ymm2, ymm3, ymm4
-        vpxor   ymm2, ymm2, ymm14               # the undecided edges
-        vpshufb ymm3, ymm15, ymm3               # how many ON
-        vpshufb ymm4, ymm15, ymm4               # how many OFF
-        vpcmpgtb ymm6, ymm3, ymm13
-        vpor    ymm5, ymm5, ymm6                # three ON
-        vpcmpgtb ymm6, ymm4, ymm13
-        vpor    ymm5, ymm5, ymm6                # three OFF
-        vpcmpeqb ymm3, ymm3, ymm13              # two ON: the rest go OFF
-        vpcmpeqb ymm4, ymm4, ymm13              # two OFF: the rest go ON
-        vpand   ymm4, ymm4, ymm2
-        vpsllw  ymm2, ymm2, 4
-        vpand   ymm2, ymm2, ymm8
-        vpand   ymm2, ymm2, ymm3
-        vpor    ymm2, ymm2, ymm4
-        vpcmpeqb ymm6, ymm1, ymm8               # a hole has four OFF edges by design
-        vpandn  ymm5, ymm6, ymm5
-        vpor    ymm7, ymm7, ymm5
-        .endm
+# The chain walk keeps five slots in flight; a slot is (cell, previous cell) in two
+# registers.  A step computes the next cell into the previous cell's register, so the
+# two registers swap roles every step and the walk loop is unrolled twice: STEP and
+# ENDED take (cur, prev) in the order of that half.
 
-# REFILL k, cur32, cur16, cur64, prev32, next: slot k takes the next end of the list
-# that is not yet visited and continues at next; with none left the slot goes idle.
-        .macro  REFILL k, cur32, cur16, cur64, prev32, next
+# REFILL k, cur32, cur16, cur64, prev32, prev64, next: slot k takes the next end of the
+# list whose chain has not been walked yet (other[] of that end still 0) and continues
+# at next.  Both registers get the cell, so either role order works for the next step.
+# With the list exhausted the slot is parked on the two-cell cycle PARK_A <-> PARK_B
+# (other[0], see .Lsum_tab), set up for the swapped role order of the next half; the
+# walk ends when all five slots are parked.
+        .macro  REFILL k, cur32, cur16, cur64, prev32, prev64, next
 .Lrf\@:
         mov     rax, [rsp + 40]
         cmp     rax, [rsp + 32]
-        jae     .Lid\@
+        jae     .Lpk\@
         movzx   \cur32, word ptr [rax]
         add     qword ptr [rsp + 40], 2
-        bt      [r15 + VISIT], \cur32
-        jc      .Lrf\@                          # already the far end of a walked chain
-        bts     [r15 + VISIT], \cur32
-        mov     [rsp + 48 + 2*\k], \cur16
-        mov     dword ptr [rsp + 58 + 4*\k], 0
+        cmp     word ptr [r15 + OTHER + \cur64*2], 0
+        jne     .Lrf\@                          # already the far end of a walked chain
+        mov     [rsp + 112 + 2*\k], \cur16
+        mov     [rsp + 128 + 4*\k], r14d         # the half it starts in
         mov     \prev32, \cur32                 # came from nowhere: the step is the one edge
-        or      dword ptr [rsp + 80], 1 << \k
         jmp     \next
-.Lid\@:
-        and     dword ptr [rsp + 80], ~(1 << \k)
-        jmp     \next
+.Lpk\@:
+        mov     \prev32, PARK_A
+        mov     \cur32, PARK_B
+        inc     dword ptr [rsp + 80]
+        cmp     dword ptr [rsp + 80], NSLOTS
+        jb      \next
+        jmp     .Lwalk_done
         .endm
 
-# STEP k, cur32, cur64, prev32: slot k, if active, moves one cell along its chain; at
-# the far end it records the pair and refills (ENDED, out of line).
-        .macro  STEP k, cur32, cur64, prev32
-        test    dword ptr [rsp + 80], 1 << \k
-        jz      .Lskip_\k
-        movzx   eax, byte ptr [r12 + \cur64]
-        and     eax, 15
-        mov     eax, [r15 + H_SUM + rax*4]
-        lea     eax, [rax + \cur64*2]
-        sub     eax, \prev32                    # the next cell; cur itself at an end
-        cmp     eax, \cur32
-        je      .Lend_\k
-        inc     dword ptr [rsp + 58 + 4*\k]
-        mov     \prev32, \cur32
-        mov     \cur32, eax
-.Lskip_\k:
+# STEP k, h, cur32, cur64, prev32, prev64: slot k moves one cell along its chain, the
+# next cell into prev; at the far end (next = cur) it records the pair and refills.
+        .macro  STEP k, h, cur32, cur64, prev16, prev32
+        neg     \prev16
+        add     \prev16, [r15 + STEPS + \cur64*2]   # the next cell; cur itself at an end
+        cmp     \prev32, \cur32
+        je      .Lend_\k\h
+.Lskip_\k\h:
         .endm
 
-# ENDED k, cur32, cur16, cur64, prev32: the chain of slot k ended at cur.
-        .macro  ENDED k, cur32, cur16, cur64, prev32
-.Lend_\k:
-        movzx   eax, word ptr [rsp + 48 + 2*\k]  # where it started
-        mov     [r13 + rax*2], \cur16
-        mov     [r13 + \cur64*2], ax
-        bts     [r15 + VISIT], \cur32
+# ENDED k, h, cur32, cur16, cur64, prev32, prev64: the chain of slot k ended at cur
+# (prev = cur too).  Steps taken: the halves since it started, less the final one.
+        .macro  ENDED k, h, cur32, cur16, cur64, prev32, prev64
+.Lend_\k\h:
+        movzx   eax, word ptr [rsp + 112 + 2*\k]  # where it started
+        mov     [r15 + OTHER + rax*2], \cur16
+        mov     [r15 + OTHER + \cur64*2], ax
         cmp     eax, \cur32
         jae     1f                              # the walk from the other end counts
-        mov     eax, [rsp + 58 + 4*\k]
+        mov     eax, r14d
+        sub     eax, [rsp + 128 + 4*\k]
+        lea     eax, [rax - 1]
         add     [rsp + 84], eax
+        movzx   \prev32, word ptr [rsp + 112 + 2*\k]   # prev is free: the start again
+        lea     eax, [\prev64 + 256]
+        sub     eax, \cur32                     # 255 or 0: the ends are adjacent
+        cmp     eax, 255
+        ja      1f
+        je      2f
+        test    eax, eax
+        jnz     1f
+2:
+        mov     eax, [rsp + 96]                 # keep the pair for the single-loop rule
+        cmp     eax, MAXPAIRS
+        jae     3f
+        mov     [r15 + PAIRS + rax*8], \prev32
+        mov     [r15 + PAIRS + rax*8 + 4], \cur32
+        inc     dword ptr [rsp + 96]
+        jmp     1f
+3:
+        mov     dword ptr [rsp + 100], 1        # too many: scan every chain instead
 1:
-        REFILL  \k, \cur32, \cur16, \cur64, \prev32, .Lskip_\k
+        REFILL  \k, \cur32, \cur16, \cur64, \prev32, \prev64, .Lskip_\k\h
         .endm
 
         .text
@@ -300,8 +284,9 @@ day09_load:
 # int day09_solve(void *h, int64_t *part1, int64_t *part2)
 #
 # Register roles for the whole solve and its helpers:
-#   r15 h   r12 cells   r13 other   r14 work stack top (next free slot)
-#   rbx the degree table   ebp live edges
+#   r15 h   r12 cells   r13 other   r14 work queue tail (next free slot)
+#   rbx work queue head (next to pop)   ebp live edges
+#   (the chain walk borrows all of them but r15; see there)
 day09_solve:
         push    rbx
         push    rbp
@@ -309,7 +294,7 @@ day09_solve:
         push    r13
         push    r14
         push    r15
-        sub     rsp, 96
+        sub     rsp, 160
         # [rsp] part1*  [rsp+8] part2*  [rsp+16] saved rbx  [rsp+24] live during the walk
         # [rsp+32] end of the ends list  [rsp+40] its read pointer
         # [rsp+48] 5 x u16 start cell of each walking slot  [rsp+58] 5 x dword its steps
@@ -317,16 +302,20 @@ day09_solve:
         mov     [rsp], rsi                      # part1*
         mov     [rsp + 8], rdx                  # part2*
         mov     r15, rdi
-        vmovdqu xmm0, [rip + .Ldelta]
-        vmovdqu [r15 + H_DELTA], xmm0
-        vmovdqu ymm0, [rip + .Lsum_tab]
-        vmovdqu [r15 + H_SUM], ymm0
-        vmovdqu ymm0, [rip + .Lsum_tab + 32]
-        vmovdqu [r15 + H_SUM + 32], ymm0
+        vbroadcasti128 ymm0, [rip + .Ldelta]     # twice: indexed by an ON or OFF bit
+        vmovdqu [r15 + H_DELTA], ymm0
         lea     r12, [r15 + CELLS]
         lea     r13, [r15 + OTHER]
         lea     r14, [r15 + WORK]
-        lea     rbx, [rip + .Ltable]
+        lea     rbx, [r15 + WORK]               # queue head
+        lea     rsi, [rip + .Ltable]
+        xor     ecx, ecx
+.Ltcopy:
+        vmovdqu ymm0, [rsi + rcx]
+        vmovdqu [r15 + DTAB + rcx], ymm0
+        add     ecx, 32
+        cmp     ecx, 256
+        jb      .Ltcopy
         xor     ebp, ebp
         mov     dword ptr [r15 + H_PHASE], 0
         mov     dword ptr [r15 + H_DEPTH], 0
@@ -435,37 +424,20 @@ day09_solve:
         mov     [r15 + H_NCELLS], eax
 
         # ---- part 1: sweeps of the degree rule ----
-        # ymm15 popcount of a nibble  ymm14 0x0f  ymm13 2  ymm12 0x11  ymm11 0x44
-        # ymm10 0x88  ymm9 0x22  ymm8 0xf0  ymm7 accumulates contradictions
-        vbroadcasti128 ymm15, [rip + .Lpop_tab]
-        vpbroadcastb ymm14, byte ptr [rip + .Lc0f]
-        vpbroadcastb ymm13, byte ptr [rip + .Lc02]
-        vpbroadcastb ymm12, byte ptr [rip + .Lc11]
-        vpbroadcastb ymm11, byte ptr [rip + .Lc44]
-        vpbroadcastb ymm10, byte ptr [rip + .Lc88]
-        vpbroadcastb ymm9, byte ptr [rip + .Lc22]
-        vpbroadcastb ymm8, byte ptr [rip + .Lcf0]
-        vpxor   ymm7, ymm7, ymm7
         lea     r11d, [r9 + 31]
         shr     r11d, 5                         # chunk columns
-        # A chunk whose 32 cells all have their four edges decided is skipped by later
-        # sweeps (its flag in settled): nothing can change there but a contradiction, and
-        # the final pass below reads every chunk and sees those.
-        vpxor   ymm0, ymm0, ymm0
-        vmovdqa [r15 + SETTLED], ymm0
-        vmovdqa [r15 + SETTLED + 32], ymm0
-        vmovdqa [r15 + SETTLED + 64], ymm0
-        vmovdqa [r15 + SETTLED + 96], ymm0
-        mov     ecx, [r15 + H_ROWS]
-        shl     ecx, 3                          # rows * 8 flags, 128 cleared already
-        lea     rdi, [r15 + SETTLED + 128]
-        sub     ecx, 128
-        jbe     .Lsweep
-.Lsclr:
-        vmovdqu [rdi], ymm0
-        add     rdi, 32
-        sub     ecx, 32
-        ja      .Lsclr
+        # The sweeps use AVX-512 (VL/BW/VBMI) at ymm width: the gather is two
+        # vpternlogd bit-selects that merge two neighbours each before one shift, and
+        # the degree rule is two vpermb lookups (the ON nibble -> OFF bits to add, the
+        # OFF nibble -> ON bits to add) and one three-way OR.  Contradictions are not
+        # looked for here: they persist, and the final pass below finds them.
+        #   ymm16 0x11  ymm17 0x44  ymm18 0xcc  ymm19 ON -> OFF bits  ymm20 OFF -> ON bits
+        vpbroadcastb ymm16, byte ptr [rip + .Lc11]
+        vpbroadcastb ymm17, byte ptr [rip + .Lc44]
+        vpbroadcastb ymm18, byte ptr [rip + .Lccc]
+        vmovdqu64 ymm19, [rip + .Lon_tab]
+        vmovdqu64 ymm20, [rip + .Loff_tab]
+        mov     r9d, [r15 + H_H]
 .Lsweep:
         xor     r10d, r10d                      # cells changed this sweep
         xor     ecx, ecx                        # chunk column
@@ -479,31 +451,28 @@ day09_solve:
         shl     esi, 8
         add     rsi, rdi
         mov     edx, r8d
-        lea     r9, [r15 + SETTLED + rcx]
-        lea     r9, [r9 + r8*8]                 # &settled[row][col]
 .Lsw_row:
-        cmp     byte ptr [r9], 0
-        jne     .Lsw_next
-        RULE    rsi
-        vpor    ymm2, ymm2, ymm1                # the cell with what follows
+        vmovdqu ymm0, [rsi]
+        vmovdqu ymm1, [rsi + 256]               # below's bits 0,4 | left's bits 1,5 ...
+        vpternlogd ymm1, ymm16, [rsi - 1], 0xe2
+        vpsllw  ymm1, ymm1, 2                   # ... -> our down 2,6 and left 3,7
+        vmovdqu ymm3, [rsi - 256]               # above's bits 2,6 | right's bits 3,7 ...
+        vpternlogd ymm3, ymm17, [rsi + 1], 0xe2
+        vpsrlw  ymm3, ymm3, 2                   # ... -> our up 0,4 and right 1,5
+        vpternlogd ymm1, ymm18, ymm3, 0xe2      # 0xcc from the first, 0x33 the second
+        vpor    ymm1, ymm1, ymm0
+        vpermb  ymm2, ymm1, ymm19               # two ON: the rest OFF
+        vpsrlw  ymm3, ymm1, 4
+        vpermb  ymm3, ymm3, ymm20               # two OFF: the rest ON
+        vpternlogd ymm2, ymm3, ymm1, 0xfe
         vmovdqu [rsi], ymm2
-        vpcmpeqb ymm3, ymm2, ymm0
-        vpmovmskb eax, ymm3
-        not     eax
+        vpcmpneqb k1, ymm2, ymm0
+        kmovd   eax, k1
         popcnt  eax, eax
         add     r10d, eax
-        vpsrlw  ymm3, ymm2, 4
-        vpor    ymm3, ymm3, ymm2
-        vpand   ymm3, ymm3, ymm14
-        vpcmpeqb ymm3, ymm3, ymm14              # every edge decided
-        vpmovmskb eax, ymm3
-        cmp     eax, -1
-        sete    byte ptr [r9]
-.Lsw_next:
         add     rsi, 512
-        add     r9, 16
         add     edx, 2
-        cmp     edx, [r15 + H_H]
+        cmp     edx, r9d
         jbe     .Lsw_row
         dec     r8d
         jz      .Lsw_parity
@@ -512,10 +481,13 @@ day09_solve:
         jb      .Lsw_col
         cmp     r10d, THRESH
         jae     .Lsweep
+        mov     r9d, [r15 + H_W]
 
         # ---- the last few deductions on a worklist ----
         # One more pass over every chunk gathers what the last sweep decided (the rule is
         # not applied), pushes every cell it would act on, and catches any contradiction.
+        vpbroadcastb ymm21, byte ptr [rip + .Lc0f]
+        kxord   k7, k7, k7                      # contradictions
         xor     ecx, ecx
 .Lseed_col:
         mov     edi, ecx
@@ -528,12 +500,26 @@ day09_solve:
         add     rsi, rdi
         mov     edx, r8d
 .Lseed_row:
-        RULE    rsi
-        vmovdqu [rsi], ymm1
-        vpxor   ymm3, ymm3, ymm3
-        vpcmpeqb ymm2, ymm2, ymm3
-        vpmovmskb eax, ymm2
-        not     eax
+        vmovdqu ymm0, [rsi]                     # the sweep's gather and rule
+        vmovdqu ymm1, [rsi + 256]
+        vpternlogd ymm1, ymm16, [rsi - 1], 0xe2
+        vpsllw  ymm1, ymm1, 2
+        vmovdqu ymm3, [rsi - 256]
+        vpternlogd ymm3, ymm17, [rsi + 1], 0xe2
+        vpsrlw  ymm3, ymm3, 2
+        vpternlogd ymm1, ymm18, ymm3, 0xe2
+        vpor    ymm1, ymm1, ymm0
+        vpermb  ymm2, ymm1, ymm19
+        vpsrlw  ymm3, ymm1, 4
+        vpermb  ymm3, ymm3, ymm20
+        vpternlogd ymm2, ymm3, ymm1, 0xfe       # the cell as the rule would leave it
+        vmovdqu [rsi], ymm1                     # store the gather only
+        vpsrlw  ymm3, ymm2, 4
+        vpternlogd ymm3, ymm2, ymm21, 0x80      # ON & OFF & 0x0f: a contradiction
+        vptestmb k2, ymm3, ymm3
+        kord    k7, k7, k2
+        vpcmpneqb k1, ymm2, ymm1                # the cells the rule acts on
+        kmovd   eax, k1
         test    eax, eax
         jz      .Lseed_next
         mov     r9, rsi
@@ -555,7 +541,7 @@ day09_solve:
         inc     ecx
         cmp     ecx, r11d
         jb      .Lseed_col
-        vptest  ymm7, ymm7
+        kortestd k7, k7
         jnz     .Lerr_nosol_v
         vzeroupper
         call    .Ldrain
@@ -574,10 +560,29 @@ day09_solve:
         vpxor   ymm1, ymm1, ymm1
         lea     rdi, [r15 + ENDS]               # the cells with one live edge, in order
         lea     rsi, [r12 + 256 + 1]
+        # steps[cell] = 2 cell + sum[ON nibble] (mod 2^16): a walk at cur, from prev,
+        # goes on to steps[cur] - prev
+        vmovdqu64 zmm16, [rip + .Lsum_tab]
+        vmovdqu64 zmm19, [rip + .Lramp]         # 2 x the index of each cell of the chunk
+        mov     eax, 2*(256 + 1)
+        vpbroadcastw zmm18, eax
+        vpaddw  zmm19, zmm19, zmm18
+        mov     eax, 64
+        vpbroadcastw zmm18, eax                 # 2 x 32 cells
+        mov     eax, 512
+        vpbroadcastw zmm20, eax                 # 2 x one row
+        lea     r10, [r15 + STEPS + 2*(256 + 1)]
         mov     r8d, [r15 + H_H]
 .Lxrow:
         xor     ecx, ecx
+        vmovdqa64 zmm17, zmm19
+        vpaddw  zmm19, zmm19, zmm20
 .Lxchunk:
+        vpmovzxbw zmm4, [rsi + rcx]
+        vpermw  zmm4, zmm4, zmm16
+        vpaddw  zmm4, zmm4, zmm17
+        vpaddw  zmm17, zmm17, zmm18
+        vmovdqu64 [r10 + rcx*2], zmm4
         vmovdqu ymm2, [rsi + rcx]
         vpand   ymm2, ymm2, ymm14
         vpshufb ymm2, ymm15, ymm2               # live edges per cell
@@ -593,6 +598,7 @@ day09_solve:
         tzcnt   edx, eax
         add     edx, r9d
         mov     [rdi], dx
+        mov     word ptr [r15 + OTHER + rdx*2], 0       # not walked yet
         add     rdi, 2
         blsr    eax, eax
         jnz     .Lxbit
@@ -601,6 +607,7 @@ day09_solve:
         cmp     ecx, [r15 + H_W]
         jb      .Lxchunk
         add     rsi, 256
+        add     r10, 512
         dec     r8d
         jnz     .Lxrow
         mov     [rsp + 32], rdi                 # end of the list
@@ -610,55 +617,64 @@ day09_solve:
         vpaddq  xmm0, xmm0, xmm1
         vmovd   ebp, xmm0
         shr     ebp, 1                          # live
-        # clear the visited bits
-        vpxor   ymm0, ymm0, ymm0
-        lea     rdi, [r15 + VISIT]
-        mov     ecx, [r15 + H_ROWS]
-.Lvclr:
-        vmovdqa [rdi], ymm0
-        add     rdi, 32
-        dec     ecx
-        jnz     .Lvclr
         vzeroupper
 
-        # Walk every chain from one end to the other, five chains at a time so that the
+        # Walk every chain from one end to the other, six chains at a time so that the
         # dependent loads of one overlap with the others'.  A step from cell c, having
-        # come from cell p, goes to 2c + sum[c's ON nibble] - p: the step of the edge we
-        # did not arrive by, and c itself at an end (one edge, the one we arrived by).
-        # A slot takes the next end of the list that is not yet
-        # visited (an end is visited when taken, or when some walk arrives there), walks
-        # to the far end, records the pair in other[] and takes the next.  Two slots may
+        # come from cell p, goes to 2c + sum[c's ON nibble] - p = steps[c] - p: the step
+        # of the edge we did not arrive by, and c itself at an end (one edge, the one we
+        # arrived by).  A slot takes the next end of the list whose other[] is still 0
+        # (the scan above zeroed it; a walk that arrives at an end sets it), walks to
+        # the far end, records the pair in other[] and takes the next.  Two slots may
         # walk the same chain from both ends when both were taken before either arrived;
         # the walk that started at the smaller index is the one whose steps count, so
-        # the edges on chains are counted exactly once.
-        #   (r8, r9) (r10, r11) (rcx, rdx) (rsi, rdi) (rbx, rbp): the (cell, previous
-        #   cell) of slots 0-4; eax scratch
+        # the edges on chains are counted exactly once.  r14 counts half-steps.
+        #   (r8, r9) (r10, r11) (rcx, rdx) (rsi, rdi) (rbx, rbp) (r12, r13): the two
+        #   registers of slots 0-5 (cell and previous cell, roles swapping each half);
+        #   eax scratch
         mov     [rsp + 16], rbx
         mov     [rsp + 24], rbp
+        mov     [rsp + 88], r14
         lea     rax, [r15 + ENDS]
         mov     [rsp + 40], rax
-        mov     qword ptr [rsp + 80], 0         # active slots, edges walked
-        REFILL  0, r8d, r8w, r8, r9d, .Lwfill1
+        mov     qword ptr [rsp + 80], 0         # parked slots, edges walked
+        mov     qword ptr [rsp + 96], 0         # adjacent pairs, overflow
+        mov     dword ptr [r15 + STEPS + 2*PARK_A], 2   # the park cycle: 2 - 1 = 1, 0 - 0 = 0
+        xor     r14d, r14d                      # halves stepped
+        REFILL  0, r9d, r9w, r9, r8d, r8, .Lwfill1
 .Lwfill1:
-        REFILL  1, r10d, r10w, r10, r11d, .Lwfill2
+        REFILL  1, r11d, r11w, r11, r10d, r10, .Lwfill2
 .Lwfill2:
-        REFILL  2, ecx, cx, rcx, edx, .Lwfill3
+        REFILL  2, edx, dx, rdx, ecx, rcx, .Lwfill3
 .Lwfill3:
-        REFILL  3, esi, si, rsi, edi, .Lwfill4
+        REFILL  3, edi, di, rdi, esi, rsi, .Lwfill4
 .Lwfill4:
-        REFILL  4, ebx, bx, rbx, ebp, .Lwalk
+        REFILL  4, ebp, bp, rbp, ebx, rbx, .Lwfill5
+.Lwfill5:
+        REFILL  5, r13d, r13w, r13, r12d, r12, .Lwalk
+        .p2align 4
 .Lwalk:
-        cmp     dword ptr [rsp + 80], 0
-        je      .Lwalk_done
-        STEP    0, r8d, r8, r9d
-        STEP    1, r10d, r10, r11d
-        STEP    2, ecx, rcx, edx
-        STEP    3, esi, rsi, edi
-        STEP    4, ebx, rbx, ebp
+        inc     r14d
+        STEP    0, a, r8d, r8, r9w, r9d
+        STEP    1, a, r10d, r10, r11w, r11d
+        STEP    2, a, ecx, rcx, dx, edx
+        STEP    3, a, esi, rsi, di, edi
+        STEP    4, a, ebx, rbx, bp, ebp
+        STEP    5, a, r12d, r12, r13w, r13d
+        inc     r14d
+        STEP    0, b, r9d, r9, r8w, r8d
+        STEP    1, b, r11d, r11, r10w, r10d
+        STEP    2, b, edx, rdx, cx, ecx
+        STEP    3, b, edi, rdi, si, esi
+        STEP    4, b, ebp, rbp, bx, ebx
+        STEP    5, b, r13d, r13, r12w, r12d
         jmp     .Lwalk
 .Lwalk_done:
         mov     ebp, [rsp + 24]                 # live
         mov     rbx, [rsp + 16]
+        mov     r14, [rsp + 88]
+        lea     r12, [r15 + CELLS]
+        lea     r13, [r15 + OTHER]
         cmp     ebp, [rsp + 84]                 # every live edge is on a chain?
         je      .Lp2_start
         # some live edges are not on any chain: a closed loop exists already.  It is the
@@ -696,7 +712,20 @@ day09_solve:
         lea     eax, [rbp + 1]
         cmp     eax, [r15 + H_NCELLS]
         jae     .Lp2_drain                      # solved, or one edge short of it
-        # the chains formed so far: are the two ends of any of them adjacent?
+        # the chains formed so far: are the two ends of any of them adjacent?  The
+        # walk kept the chains whose ends are (unless there were too many)
+        cmp     dword ptr [rsp + 100], 0
+        jne     .Lescan_all
+        xor     esi, esi
+.Lpairs:
+        cmp     esi, [rsp + 96]
+        jae     .Lp2_drain
+        mov     r10d, [r15 + PAIRS + rsi*8]
+        mov     r8d, [r15 + PAIRS + rsi*8 + 4]
+        inc     esi
+        call    .Lcheck_ends
+        jmp     .Lpairs
+.Lescan_all:
         lea     rsi, [r15 + ENDS]
 .Lescan:
         cmp     rsi, [rsp + 32]
@@ -791,6 +820,7 @@ day09_solve:
         mov     esi, r8d
         lea     edx, [r11 + 4]                  # the same edge, OFF
         lea     r14, [r15 + WORK]               # whatever was queued is void
+        mov     rbx, r14
         call    .Lapply
         test    eax, eax
         jnz     .Lbacktrack
@@ -805,7 +835,7 @@ day09_solve:
         xor     eax, eax
 .Lret:
         vzeroupper
-        add     rsp, 96
+        add     rsp, 160
         pop     r15
         pop     r14
         pop     r13
@@ -821,24 +851,30 @@ day09_solve:
 .Lerr_depth:  mov eax, 3
               jmp .Lret
 
-        ENDED   0, r8d, r8w, r8, r9d
-        ENDED   1, r10d, r10w, r10, r11d
-        ENDED   2, ecx, cx, rcx, edx
-        ENDED   3, esi, si, rsi, edi
-        ENDED   4, ebx, bx, rbx, ebp
+        ENDED   0, a, r8d, r8w, r8, r9d, r9
+        ENDED   1, a, r10d, r10w, r10, r11d, r11
+        ENDED   2, a, ecx, cx, rcx, edx, rdx
+        ENDED   3, a, esi, si, rsi, edi, rdi
+        ENDED   4, a, ebx, bx, rbx, ebp, rbp
+        ENDED   5, a, r12d, r12w, r12, r13d, r13
+        ENDED   0, b, r9d, r9w, r9, r8d, r8
+        ENDED   1, b, r11d, r11w, r11, r10d, r10
+        ENDED   2, b, edx, dx, rdx, ecx, rcx
+        ENDED   3, b, edi, di, rdi, esi, rsi
+        ENDED   4, b, ebp, bp, rbp, ebx, rbx
+        ENDED   5, b, r13d, r13w, r13, r12d, r12
         .size   day09_solve, .-day09_solve
 
 
 # .Ldrain: pop cells until the work stack is empty, applying the degree rule to each.
 # eax = 0, or 1 on a contradiction (the stack is then left as it is).
 .Ldrain:
-        lea     rax, [r15 + WORK]
-        cmp     r14, rax
+        cmp     rbx, r14
         je      .Ldrain_done
-        sub     r14, 2
-        movzx   esi, word ptr [r14]
+        movzx   esi, word ptr [rbx]
+        add     rbx, 2
         movzx   ecx, byte ptr [r12 + rsi]
-        movzx   ecx, byte ptr [rbx + rcx]       # the bits that follow
+        movzx   ecx, byte ptr [r15 + DTAB + rcx]  # the bits that follow
         test    ecx, ecx
         jz      .Ldrain
         cmp     ecx, 0xff
@@ -853,6 +889,8 @@ day09_solve:
         jnz     .Ldrain_bits
         jmp     .Ldrain
 .Ldrain_done:
+        lea     rbx, [r15 + WORK]               # empty: start the queue over
+        mov     r14, rbx
         xor     eax, eax
         ret
 .Ldrain_contra:
@@ -869,17 +907,14 @@ day09_solve:
         movzx   eax, byte ptr [r12 + rsi]
         bts     eax, edx
         mov     [r12 + rsi], al
-        mov     edi, edx
-        and     edi, 3
-        lea     r8, [rip + .Ldelta]
-        movsxd  r8, dword ptr [r8 + rdi*4]
-        lea     r9d, [rsi + r8]                 # the neighbour
+        mov     r9d, esi
+        add     r9d, [r15 + H_DELTA + rdx*4]    # the neighbour
         movzx   r11d, byte ptr [r12 + r9]
         mov     r10d, edx
         xor     r10d, 2                         # the same edge seen from there
         bts     r11d, r10d
         mov     [r12 + r9], r11b
-        cmp     byte ptr [rbx + r11], 0
+        cmp     byte ptr [r15 + DTAB + r11], 0
         je      .Lapply_nopush
         mov     [r14], r9w
         add     r14, 2
@@ -892,15 +927,13 @@ day09_solve:
         # far end of the chain through each cell: the cell itself if this is its first
         # live edge, else the recorded other end (it was an end until now)
         and     eax, 15
-        popcnt  edi, eax
         movzx   r10d, word ptr [r13 + rsi*2]
-        cmp     edi, 1
-        cmove   r10d, esi                       # far_x
+        blsr    edi, eax                        # one ON bit: this is its first live edge
+        cmovz   r10d, esi                       # far_x
         and     r11d, 15
-        popcnt  edi, r11d
         movzx   r8d, word ptr [r13 + r9*2]
-        cmp     edi, 1
-        cmove   r8d, r9d                        # far_n
+        blsr    edi, r11d
+        cmovz   r8d, r9d                        # far_n
         cmp     r10d, r9d                       # the neighbour is our own far end:
         je      .Lapply_close                   #   this edge closes a loop
         mov     [r13 + r10*2], r8w
@@ -908,7 +941,11 @@ day09_solve:
         lea     edi, [rbp + 1]
         cmp     edi, [r15 + H_NCELLS]
         je      .Lapply_ok                      # the next edge is the last: may close
-        call    .Lcheck_ends
+        mov     edi, r8d                        # .Lcheck_ends, its common case inline:
+        sub     edi, r10d                       #   the two ends are far apart
+        lea     eax, [rdi + 256]
+        cmp     eax, 512
+        jbe     .Lce_near                       # (returns eax = 0)
 .Lapply_ok:
         xor     eax, eax
         ret
@@ -921,10 +958,11 @@ day09_solve:
 
 # .Lcheck_ends: r10d and r8d are the two ends of one chain.  If they are adjacent and
 # the edge between them is undecided it goes OFF, both cells pushed.
-# Clobbers eax, edi, r11.  Keeps r8, r10, rsi, rdx, rcx, r9.
+# Returns eax = 0.  Clobbers edi, r11.  Keeps r8, r10, rsi, rdx, rcx, r9.
 .Lcheck_ends:
         mov     edi, r8d
         sub     edi, r10d                       # far_n - far_x
+.Lce_near:
         mov     eax, 1                          # +1: to the right
         cmp     edi, 1
         je      .Lce_dir
@@ -955,6 +993,7 @@ day09_solve:
         mov     [r14 + 2], r8w
         add     r14, 4
 .Lce_ret:
+        xor     eax, eax
         ret
 
 
@@ -977,64 +1016,55 @@ day09_solve:
 
 
 # .Lscore: rax = sum over cells of time[piece] * (1 + row + 1000 col), where a cell
-# whose ON nibble is not yet a pair contributes nothing.  Three dword sums are kept
-# per 16-cell chunk: T = sum t, R = sum t*row, C = sum t*col; the answer is
-# T + R + 1000 C.  Clobbers rsi, rcx, r8, r9, rdi, ymm0-15.
+# whose ON nibble is not yet a pair contributes nothing.  Per 32-cell chunk a vpermb
+# turns the ON nibble into the piece's time t (a signed byte), and two AVX-512 VNNI
+# vpdpbusd accumulate, four bytes per dword, A = sum t (1 + row) against a broadcast
+# row byte and C = sum t col against the column bytes; the answer is A + 1000 C.
+# (EVEX only: ymm16-ymm23, Zen 4 has AVX512-VNNI but not the VEX AVX-VNNI.)
+# Clobbers rsi, rcx, r8, r9, ymm16-23.
 .Lscore:
-        vbroadcasti128 ymm15, [rip + .Ltime_tab]
-        vpbroadcastb ymm14, byte ptr [rip + .Lc0f]
-        vpcmpeqw ymm13, ymm13, ymm13
-        vpsrlw  ymm13, ymm13, 15                # 1 in every word
-        vmovdqu ymm12, [rip + .Lcol0]           # 0..15
-        vpbroadcastw ymm11, word ptr [rip + .Lw16]
-        vpxor   ymm0, ymm0, ymm0                # T
-        vpxor   ymm1, ymm1, ymm1                # C
-        vpxor   ymm2, ymm2, ymm2                # R
+        vmovdqu64 ymm16, [rip + .Ltime_tab]     # ON nibble -> t, twice (bit 4 ignored)
+        vmovdqu64 ymm17, [rip + .Lcol32]        # 0..31
+        mov     ecx, 32
+        vpbroadcastb ymm18, ecx
+        vpxord  ymm19, ymm19, ymm19             # A
+        vpxord  ymm20, ymm20, ymm20             # C
         lea     rsi, [r12 + 256 + 1]
         mov     r8d, [r15 + H_H]
-        xor     r9d, r9d                        # row
+        mov     r9d, 1                          # 1 + row
 .Lsrow:
-        vmovd   xmm10, r9d
-        vpbroadcastw ymm10, xmm10
-        vmovdqa ymm9, ymm12                     # column of each lane
+        vpbroadcastb ymm21, r9d
+        vmovdqa64 ymm22, ymm17                  # column of each lane
         xor     ecx, ecx
 .Lschunk:
-        vmovdqu xmm3, [rsi + rcx]
-        vpand   xmm3, xmm3, xmm14
-        vpshufb xmm3, xmm15, xmm3               # time of the piece, 0 if undecided
-        vpmovzxbw ymm3, xmm3
-        vpmaddwd ymm4, ymm3, ymm13
-        vpaddd  ymm0, ymm0, ymm4
-        vpmaddwd ymm4, ymm3, ymm9
-        vpaddd  ymm1, ymm1, ymm4
-        vpmaddwd ymm4, ymm3, ymm10
-        vpaddd  ymm2, ymm2, ymm4
-        vpaddw  ymm9, ymm9, ymm11
-        add     ecx, 16
+        vmovdqu64 ymm23, [rsi + rcx]
+        vpermb  ymm23, ymm23, ymm16             # time of the piece, 0 if undecided
+        vpdpbusd ymm19, ymm21, ymm23
+        vpdpbusd ymm20, ymm22, ymm23
+        vpaddb  ymm22, ymm22, ymm18
+        add     ecx, 32
         cmp     ecx, [r15 + H_W]
         jb      .Lschunk
         add     rsi, 256
         inc     r9d
         dec     r8d
         jnz     .Lsrow
-        vpaddd  ymm0, ymm0, ymm2                # T + R
-        vextracti128 xmm4, ymm0, 1
-        vpaddd  xmm0, xmm0, xmm4
-        vextracti128 xmm5, ymm1, 1
-        vpaddd  xmm1, xmm1, xmm5
-        vpshufd xmm4, xmm0, 0xee
-        vpaddd  xmm0, xmm0, xmm4
-        vpshufd xmm5, xmm1, 0xee
-        vpaddd  xmm1, xmm1, xmm5
-        vpshufd xmm4, xmm0, 0x55
-        vpaddd  xmm0, xmm0, xmm4
-        vpshufd xmm5, xmm1, 0x55
-        vpaddd  xmm1, xmm1, xmm5
-        vmovd   eax, xmm0
-        vmovd   ecx, xmm1
+        vextracti32x4 xmm21, ymm19, 1
+        vpaddd  xmm19, xmm19, xmm21
+        vextracti32x4 xmm22, ymm20, 1
+        vpaddd  xmm20, xmm20, xmm22
+        vpshufd xmm21, xmm19, 0xee
+        vpaddd  xmm19, xmm19, xmm21
+        vpshufd xmm22, xmm20, 0xee
+        vpaddd  xmm20, xmm20, xmm22
+        vpshufd xmm21, xmm19, 0x55
+        vpaddd  xmm19, xmm19, xmm21
+        vpshufd xmm22, xmm20, 0x55
+        vpaddd  xmm20, xmm20, xmm22
+        vmovd   eax, xmm19
+        vmovd   ecx, xmm20
         imul    rcx, rcx, 1000
         add     rax, rcx
-        vzeroupper
         ret
 
 
@@ -1072,6 +1102,17 @@ day09_free:
         .byte   0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
         .byte   0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
         .byte   0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+# ON nibble (index bits 0-3; bit 4 ignored) -> the OFF bits the degree rule adds: the
+# three edges not ON when two are
+.Lon_tab:
+        .irp    rep, 0, 1
+        .byte   0x00, 0x00, 0x00, 0xc0, 0x00, 0xa0, 0x90, 0xff, 0x00, 0x60, 0x50, 0xff, 0x30, 0xff, 0xff, 0xff
+        .endr
+# OFF nibble -> the ON bits it adds: the edges not OFF when two are
+.Loff_tab:
+        .irp    rep, 0, 1
+        .byte   0x00, 0x00, 0x00, 0x0c, 0x00, 0x0a, 0x09, 0xff, 0x00, 0x06, 0x05, 0xff, 0x03, 0xff, 0xff, 0x00
+        .endr
 # (c ^ c >> 4) & 15 -> cell byte:  '#'->1  'F'->2  '7'->4  'L'->8  '|'->b  '.'->c  'J'->e  '-'->f
 .Linit_tab:
         .byte   0x00, 0xf0, 0x90, 0x00, 0x30, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x60, 0x50
@@ -1080,20 +1121,29 @@ day09_free:
         .byte   0x00, '#',  'F',  0x00, '7',  0x00, 0x00, 0x00, 'L',  0x00, 0x00, '|',  '.',  0x00, 'J',  '-'
 # ON nibble (up 1, right 2, down 4, left 8) -> print time of that piece
 .Ltime_tab:
+        .irp    rep, 0, 1
         .byte   0, 0, 0, 11, 0, 2, 5, 0, 0, 13, 3, 0, 7, 0, 0, 0
-.Lcol0:
-        .word   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        .endr
+.Lcol32:
+        .irp    j, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        .byte   \j
+        .endr
 .Ldelta:
         .int    -256, 1, 256, -1                # up, right, down, left
 # ON nibble -> the sum of the steps of its (one or two) edges; a walk arriving from prev
 # at a cell continues to 2 cell + sum - prev (the edge not arrived by), the cell itself
 # at an end
+.Lramp:
+        .irp    j, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        .short  2*\j
+        .endr
 .Lsum_tab:
-        .int    0, -256, 1, -255, 256, 0, 257, 0, -1, -257, 0, 0, 255, 0, 0, 0
+        .irp    rep, 0, 1
+        .short  0, -256, 1, -255, 256, 0, 257, 0, -1, -257, 0, 0, 255, 0, 0, 0
+        .endr
 # ON nibble -> number of live edges
 .Lpop_tab:
         .byte   0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
-.Lw16:    .word 16
 .Lcf0:    .byte 0xf0
 .Lc0f:    .byte 0x0f
 .Lc01:    .byte 0x01
@@ -1102,6 +1152,7 @@ day09_free:
 .Lc44:    .byte 0x44
 .Lc22:    .byte 0x22
 .Lc88:    .byte 0x88
+.Lccc:    .byte 0xcc
 .Lchash:  .byte '#'
 
         .section .note.GNU-stack,"",@progbits

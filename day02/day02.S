@@ -1,4 +1,4 @@
-# day02.S -- AoC 2026 day 2 "Fulminating Farmland", x86-64 AVX2, no libc.
+# day02.S -- AoC 2026 day 2 "Fulminating Farmland", x86-64 AVX-512 (BW/VBMI), no libc.
 #
 # Exports the aoc.h contract: day02_load / day02_solve / day02_free.
 #
@@ -11,14 +11,17 @@
 #           next lower colour cyclically, so transition costs telescope too.
 #
 # So one SIMD pass needs: count of (cur > prev) bytes, OR of per-colour presence bits,
-# and the last byte.  Byte -> nibble key is (c ^ (c>>1)) & 15, collision free for roygbv
+# and the last byte, 64 bytes per iteration: the previous byte's idx comes from one
+# vpermt2b of [previous chunk | this chunk], vpcmpgtb writes a mask and a masked vpaddb
+# counts per byte (vpsadbw sums at the end).  Byte -> nibble key is (c ^ (c>>1)) & 15
+# (one vpternlogd), collision free for roygbv
 # and 0 for the zero padding after the data (which therefore never counts as "greater"
 # and contributes no presence bit, so no tail masking is needed).
 #
 # Handle layout (one anonymous mmap, page aligned):
 #   [0]  n            qword, bytes of program after stripping trailing whitespace
 #   [8]  maplen       qword
-#   [64] data         n bytes, followed by >= 32 zero bytes
+#   [64] data         n bytes, followed by >= 64 zero bytes
 
         .intel_syntax noprefix
         .text
@@ -50,7 +53,7 @@ day02_load:
         js      .Lfail_close
         mov     r12, [rsp + 48]                 # st_size
 
-        lea     r13, [r12 + 64 + 32 + 4095]     # header + padding, page rounded
+        lea     r13, [r12 + 64 + 64 + 4095]     # header + padding, page rounded
         and     r13, -4096
         mov     eax, 9                          # mmap(0, len, RW, PRIVATE|ANON, -1, 0)
         xor     edi, edi
@@ -121,33 +124,47 @@ day02_solve:
         mov     r8, [rdi]                       # n
         lea     r9, [rdi + 64]                  # data (32-byte aligned)
 
-        vpbroadcastb    ymm7, byte ptr [rip + .Lnib]
-        vbroadcasti128  ymm6, [rip + .Lidx_lut]
-        vbroadcasti128  ymm5, [rip + .Lbit_lut]
-        vpxor   ymm4, ymm4, ymm4                # previous chunk's idx (lane hi byte 31 = idx 'r' = 0)
-        vpxor   ymm3, ymm3, ymm3                # OR of presence bits
-        xor     eax, eax                        # count of cur > prev
+        vpbroadcastb    zmm7, byte ptr [rip + .Lnib]
+        vbroadcasti32x4 zmm6, [rip + .Lidx_lut]
+        vbroadcasti32x4 zmm5, [rip + .Lbit_lut]
+        vmovdqa64       zmm8, [rip + .Lprev_idx]        # vpermi2b: byte i <- byte 63 + i
+        vpbroadcastb    zmm9, byte ptr [rip + .Lone]
+        vpxord  zmm4, zmm4, zmm4                # previous chunk's idx (byte 63 = idx 'r' = 0)
+        vpxord  zmm3, zmm3, zmm3                # OR of presence bits
+        vpxord  zmm12, zmm12, zmm12             # qword sums of the counts below
+        vpxord  zmm13, zmm13, zmm13
         xor     ecx, ecx                        # offset
-
+.Lblock:                                        # at most 255 iterations per block, so the
+        lea     r10, [rcx + 255 * 64]           # byte counters cannot overflow
+        cmp     r10, r8
+        cmova   r10, r8
+        vpxord  zmm10, zmm10, zmm10             # per-byte count of cur > prev
 .Lloop:
-        vmovdqa ymm0, [r9 + rcx]                # 32 raw bytes
-        vpsrlw  ymm1, ymm0, 1
-        vpxor   ymm1, ymm1, ymm0
-        vpand   ymm1, ymm1, ymm7                # key = (c ^ c>>1) & 15
-        vpshufb ymm2, ymm6, ymm1                # idx 0..5
-        vpshufb ymm1, ymm5, ymm1                # 1 << idx
-        vpor    ymm3, ymm3, ymm1
-        vperm2i128 ymm1, ymm4, ymm2, 0x21       # [prev.hi | cur.lo]
-        vpalignr ymm1, ymm2, ymm1, 15           # idx shifted right one byte = prev
-        vmovdqa ymm4, ymm2
-        vpcmpgtb ymm1, ymm2, ymm1               # cur > prev
-        vpmovmskb r10d, ymm1
-        popcnt  r10d, r10d
-        add     eax, r10d
-        add     rcx, 32
-        cmp     rcx, r8
+        vmovdqa64 zmm0, [r9 + rcx]              # 64 raw bytes
+        vpsrlw  zmm1, zmm0, 1
+        vpternlogd zmm1, zmm0, zmm7, 0x28       # key = (c ^ c>>1) & 15
+        vpshufb zmm2, zmm6, zmm1                # idx 0..5
+        vpshufb zmm1, zmm5, zmm1                # 1 << idx
+        vpord   zmm3, zmm3, zmm1
+        vpermt2b zmm4, zmm8, zmm2               # [prev.63 | cur.0..62]: the previous byte's idx
+        vpcmpgtb k1, zmm2, zmm4                 # cur > prev
+        vpaddb  zmm10{k1}, zmm10, zmm9
+        vmovdqa64 zmm4, zmm2
+        add     rcx, 64
+        cmp     rcx, r10
         jb      .Lloop
-
+        vpsadbw zmm10, zmm10, zmm13
+        vpaddq  zmm12, zmm12, zmm10             # eight qword sums
+        cmp     rcx, r8
+        jb      .Lblock
+        vmovdqa64 zmm10, zmm12
+        vextracti64x4 ymm11, zmm10, 1
+        vpaddq  ymm10, ymm10, ymm11
+        vextracti128 xmm11, ymm10, 1
+        vpaddq  xmm10, xmm10, xmm11
+        vpshufd xmm11, xmm10, 0xee
+        vpaddq  xmm10, xmm10, xmm11
+        vmovq   rax, xmm10                      # count of cur > prev
         # part1 = idx[n-1] + 6 * (n - greater)
         mov     rcx, r8
         sub     rcx, rax                        # not-greater count
@@ -164,6 +181,8 @@ day02_solve:
         mov     [rsi], rax
 
         # part2 = 6n - 6 + tzcnt((present & 0x3e) | 0x40)
+        vextracti64x4 ymm0, zmm3, 1
+        vpor    ymm3, ymm3, ymm0
         vextracti128 xmm0, ymm3, 1
         vpor    xmm0, xmm0, xmm3
         vpshufd xmm1, xmm0, 0xee
@@ -215,5 +234,13 @@ day02_free:
         .byte   0, 0, 0, 0x10, 0x08, 0x04, 0, 0, 0x02, 0, 0, 0x01, 0, 0x20, 0, 0
 .Lnib:
         .byte   0x0f
+.Lone:
+        .byte   1
+        .p2align 6
+.Lprev_idx:                                     # byte i <- byte 63 + i of [prev | cur]
+        .byte   63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78
+        .byte   79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94
+        .byte   95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110
+        .byte   111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126
 
         .section .note.GNU-stack,"",@progbits

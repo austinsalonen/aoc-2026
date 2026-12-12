@@ -1,4 +1,4 @@
-# Day 8 -- AVX2 assembly solution, no libc.
+# Day 8 -- AVX-512 assembly solution, no libc.
 #   make        builds libday08.so (for ../harness) and ./day08 (standalone driver)
 #   make test   runs the example and compares the driver with day08.py on both inputs
 CC    = gcc

@@ -16,9 +16,10 @@ struct grid {
     int64_t W, H;
     uint8_t *rows, *bt, *dt;
     const uint8_t *hm;
-    int32_t *xs, *ys;
+    int32_t *xs;
     int64_t n;
     int64_t part1, part2;
+    int32_t *rs;
 };
 
 extern void day03_parse_grid(struct grid *g);
@@ -27,11 +28,14 @@ extern void day03_count_squares(struct grid *g);
 #define MAXDIM  160
 #define TBLROWS 336                 /* must match day03_simd.S */
 #define TBLSZ   (TBLROWS * 64)
+#define BTHEAD  (MAXDIM * 64)        /* RTq rows H-1-x+y reach down to H-W */
+#define HMROWS  (2 * MAXDIM + 16)
+#define RVSZ    ((MAXDIM + 8) * 32)  /* rows[] variant, must match day03_simd.S */
 
 struct day03 {
     struct grid g;
     uint8_t *buf;
-    void *rows, *bt, *dt, *hm, *xs, *ys;
+    void *rows, *bt, *dt, *hm, *xs, *rs;
 };
 
 static void *zalloc(size_t align, size_t size) {
@@ -79,26 +83,27 @@ day03_t *day03_load(const char *path) {
     day03_t *d = calloc(1, sizeof *d);
     if (!d) { free(buf); return NULL; }
     d->buf  = buf;
-    d->rows = zalloc(64, (size_t)(H + 8) * 64);
-    d->bt   = zalloc(64, 8 * TBLSZ + 64);
+    d->rows = zalloc(64, 8 * RVSZ);
+    d->bt   = zalloc(64, BTHEAD + TBLSZ + 64);
     d->dt   = zalloc(64, 8 * TBLSZ + 64);
     d->xs   = zalloc(64, (size_t)(W * H) * sizeof(int32_t));
-    d->ys   = zalloc(64, (size_t)(W * H) * sizeof(int32_t));
-    d->hm   = zalloc(64, 256 * 32);
-    if (!d->rows || !d->bt || !d->dt || !d->xs || !d->ys || !d->hm) {
+    d->hm   = zalloc(64, HMROWS * 32);
+    d->rs   = zalloc(64, (size_t)(H + 1) * sizeof(int32_t));
+    if (!d->rows || !d->bt || !d->dt || !d->xs || !d->hm || !d->rs) {
         day03_free(d); errno = ENOMEM; return NULL;
     }
-    /* hm[k]: 256-bit mask with bits >= k set (input independent). */
+    /* hm[k]: 256-bit mask with bits >= k set (input independent; all zero
+     * for k >= 256, entries up to W+H+8 are read). */
     uint64_t *hm = d->hm;
-    for (int k = 0; k < 256; k++)
+    for (int k = 0; k < HMROWS; k++)
         for (int w = 0; w < 4; w++) {
             int lo = w * 64;
             hm[k * 4 + w] = k >= lo + 64 ? 0 : k <= lo ? ~0ULL : ~0ULL << (k - lo);
         }
 
     d->g.buf = buf; d->g.W = W; d->g.H = H;
-    d->g.rows = d->rows; d->g.bt = d->bt; d->g.dt = d->dt; d->g.hm = d->hm;
-    d->g.xs = d->xs; d->g.ys = d->ys;
+    d->g.rows = d->rows; d->g.bt = (uint8_t *)d->bt + BTHEAD; d->g.dt = d->dt; d->g.hm = d->hm;
+    d->g.xs = d->xs; d->g.rs = d->rs;
     return d;
 }
 
@@ -114,7 +119,7 @@ int day03_solve(day03_t *d, int64_t *part1, int64_t *part2) {
 void day03_free(day03_t *d) {
     if (!d) return;
     free(d->buf); free(d->rows); free(d->bt); free(d->dt);
-    free(d->xs); free(d->ys); free(d->hm); free(d);
+    free(d->xs); free(d->hm); free(d->rs); free(d);
 }
 
 int day03_run(const char *path, int64_t *part1, int64_t *part2) {
