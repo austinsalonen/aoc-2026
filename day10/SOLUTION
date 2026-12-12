@@ -1,0 +1,6 @@
+day     = 10
+input   = day10.in
+shared  = libday10.so
+python  = day10.py
+answer1 = 38725779456
+answer2 = 1069376000
