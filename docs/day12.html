@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 12: Warped Workshop, in AVX2</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="index.html">AoC 2026 <span>in assembly</span></a>
+  <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day06.html">Day 6</a><a href="day07.html">Day 7</a><a href="day08.html">Day 8</a><a href="day09.html">Day 9</a><a href="day10.html">Day 10</a><a href="day11.html">Day 11</a><a class="cur" href="day12.html">Day 12</a></nav>
+</div></header>
+<main>
+<h1>Day 12: Warped Workshop <small>the shortest walk across a maze of 6·10<sup>12</sup> cells on a side that is never built: each level of the recursion is a sum along routes read once from the maze's tree. 64 µs.</small></h1>
+<p><span class="pill a">day12.S</span><span class="pill t">AVX2</span><span class="pill t">BMI2</span><span class="pill t">no libc</span><span class="pill">1430 lines</span></p>
+
+<p class="lede">The workshop schematic lists 36 room types. Each has a recursive diagram, a 19 × 19 grid of room names, and a mundane diagram, a 19 × 19 grid of walls and floor with one door in the middle of each wall. The workshop is room T, expanded recursively eight times and then deployed in mundane mode: a square of 19<sup>10</sup> ≈ 6·10<sup>12</sup> cells on a side. Wanted: the fewest steps from any floor cell of the leftmost column to any floor cell of the rightmost column. For the 5 × 5 example that is 19 472 200 steps across a 9 765 625-cell map; for the puzzle input it is 809 333 875 420 282.</p>
+
+<h2>1. A room is four doors</h2>
+<p>Nothing about the inside of a room matters except how far its doors are from each other. The first thing the assembly does is turn every mundane diagram into a 4 × 4 table of door-to-door distances, by breadth-first search from each door. The search is bit-parallel: a row of the room is one dword of floor bits, 24 rows fill three <code>ymm</code> registers, and one step of the search is the frontier shifted left and right (<code>vpslld</code>, <code>vpsrld</code>), rotated up and down a lane (<code>vpermd</code> with a lane-0 or lane-7 patch from the neighbouring register), ANDed with the floor and with NOT visited. A <code>vptest</code> against the other three doors' bits catches the rare step on which a door enters the frontier; that step count is the distance. Doors that cannot reach each other stay at infinity, and in the example room 9 only its top and right doors connect at all.</p>
+<div id="a1"></div>
+
+<h2>2. The block is a maze, and the maze is a tree</h2>
+<p>A room deployed recursively is an n × n arrangement of smaller blocks, and the facing doors of two neighbouring blocks are one step apart. So a block of any level is again a graph on doors, and the distances between its own doors come from the tables of its sub-blocks plus one step per junction crossed. Done naively that is a Dijkstra run per room type, per door, per level over a graph of 4 n<sup>2</sup> nodes, which is what the Python reference does in 288 ms.</p>
+<p>Two properties of the schematic make it much cheaper, and the assembly checks both rather than assuming them. First, inside every block the only doors on the outer wall that lead anywhere are the four middle ones: a door elsewhere on the wall dead-ends inside its own block, so a path through the workshop can only ever enter and leave a block through its middle doors, and every block, at every level, is a four-door room like the ones in part 1. Second, the graph of junctions inside a block is a forest. There is exactly one way from one middle door to another, so the shortest path is the only path, and its length is a fixed sum: the sub-blocks it crosses, each from one door to another, plus the junctions between them. Those sequences, the routes, depend only on which door pairs the sub-blocks connect, not on the distances, so they are built once and reused at every level.</p>
+<p>Finding the routes still means finding the one path in a maze of up to 760 junctions per room type, 36 times, and a first version did it with a scalar breadth-first search over every junction: 190 of its 220 µs. Almost all of that was dead ends. The version below peels them off first, bit-parallel on the whole grid: ten bitmaps of the n × n cells (for each of the six door pairs, whether the cell's room connects them; for each door, whether it is still alive), and a round of peeling keeps a door alive only while its connected group has at least two doors sitting on alive junctions. One round is about 250 vector instructions; 15 to 23 rounds leave the paths between the middle doors and nothing else. Then the scalar search runs over what is left, a few dozen junctions, recording for each one its parent and which room it crossed through which doors. A junction seen twice is a cycle and a door on the outer wall that survives the peeling is a hole in the four-door model; either is an error code, never a wrong answer.</p>
+<div id="a2"></div>
+
+<h2>3. Nine levels of adds</h2>
+<p>With the routes in hand, a level is trivial: for each room type and each connected pair of its doors, add up the level-below entries along the route and add the junction count. For the puzzle input that is 2150 qword adds for all 36 tables, about 0.7 µs. After each level the connectivity pattern of every table is compared with the one the routes were built from (<code>vpcmpeqq</code> against infinity, <code>vmovmskpd</code>, 16 bits per room type); if any changed, the routes are rebuilt before the next level. The example needs that once: room T's own diagram connects only its left and right middle doors, so from level 1 on T is a two-door room, not a four-door one. The puzzle input's pattern never changes. Nine levels (the recursive diagram, then eight expansions) and the answer is the left-to-right entry of T's table.</p>
+<div id="a3"></div>
+
+<h2>What was slow</h2>
+<table class="t">
+<tr><th>Version</th><th>Approach</th><th class="num">time</th></tr>
+<tr><td>Python</td><td>Door tables per level by Dijkstra over the n × n arrangement, dropping doors that reach no other door.</td><td class="num">288 ms</td></tr>
+<tr><td>day12.S, first</td><td>Routes by a scalar breadth-first search over every junction of every room type, then nine levels of sums.</td><td class="num">220 µs</td></tr>
+<tr><td>day12.S</td><td>Dead ends peeled bit-parallel first; the search only walks the 15% of junctions that survive.</td><td class="num">64 µs</td></tr>
+</table>
+<p>Where the 64 µs go (tight loop, 53 µs; the harness figure includes its clock reads and a cold cache line or two): parsing and the 64-entry name lookup 3 µs; the 144 room searches 15 µs; peeling, the search and the routes 29 µs; the nine levels 7 µs. The peeling is now the largest piece, and it is bound by the dependency through the alive bitmaps: every round reads the one before. The room searches are the other candidate: they run one door at a time, and interleaving two of them would hide most of the latency of the shift-rotate-AND chain.</p>
+
+<h2>Why it is fast</h2>
+<ul>
+<li><strong>Never build the grid.</strong> 6·10<sup>12</sup> cells on a side is a number, not a data structure. A block is the 4 × 4 table of its door distances, and the whole workshop is nine applications of one recurrence to 36 such tables.</li>
+<li><strong>Routes, not searches.</strong> In a tree the shortest path is the only path. Finding it once per room type turns each level from 50 Dijkstra runs into 2150 adds.</li>
+<li><strong>Peel before you walk.</strong> A leaf-stripping round over the whole 19 × 19 grid is 250 vector instructions and removes every dead end one cell deep; 20 rounds remove 85% of the maze before any scalar code looks at a junction.</li>
+<li><strong>Check the model, don't trust it.</strong> The two structural assumptions, four live doors per block and no cycles, are verified from the same bitmaps and the same search that build the routes, at no extra cost.</li>
+<li><strong>Rooms are bitmaps too.</strong> Level 0 is 144 breadth-first searches over 19 × 19 rooms, each a dozen or so steps of a few dozen vector instructions on three <code>ymm</code> registers.</li>
+<li><strong>A 64-entry table is four <code>vpshufb</code>.</strong> Room names become indices, and indices become door-pair bytes, with four 16-byte tables selected by the two high bits of the index and three <code>vpblendvb</code>.</li>
+</ul>
+
+<footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
+</main>
+
+<script src="anim.js"></script>
+<script>
+// The day 12 model in JavaScript, for the walkthrough animations.  Mirrors day12.S:
+// rooms as door tables, bit-parallel-style peeling (done per cell here), routes, sums.
+const EX = `Room "T":
+
+92tt9
+2929t
+TTt2T
+ttt29
+99t9t
+
+##.##
+##..#
+..#..
+#...#
+##.##
+
+
+Room "t":
+
+t9tt9
+9t2tt
+t9t9t
+tt22t
+9tt29
+
+##.##
+##..#
+..#..
+#..##
+##.##
+
+
+Room "9":
+
+92229
+ttt9t
+t2ttt
+t9t29
+9tt9t
+
+##.##
+###.#
+..#..
+#.###
+##.##
+
+
+Room "2":
+
+92299
+222t2
+222t2
+9t222
+29229
+
+##.##
+#..##
+..#..
+##..#
+##.##
+`;
+const T = 0, B = 1, L = 2, R = 3, INF = Infinity;
+const DOOR = ['T', 'B', 'L', 'R'], PAIRS = [[T, B], [T, L], [T, R], [B, L], [B, R], [L, R]];
+const OPP = [B, T, R, L];
+
+function parseSchematic(text) {
+  const rooms = {}, names = [];
+  const re = /Room "(.)":\n\n((?:[^\n]+\n)+)\n((?:[^\n]+\n)+)/g;
+  let m;
+  while ((m = re.exec(text + '\n'))) { names.push(m[1]); rooms[m[1]] = { rec: m[2].trim().split('\n'), mun: m[3].trim().split('\n') }; }
+  return { names, rooms, n: rooms[names[0]].mun.length };
+}
+const doorCells = n => { const h = n >> 1; return [[0, h], [n - 1, h], [h, 0], [h, n - 1]]; };
+
+// Level 0: breadth-first search inside a room from door a.  Returns the distance row
+// and, for the animation, the frontier of every step.
+function roomBFS(mun, a) {
+  const n = mun.length, cells = doorCells(n), [sr, sc] = cells[a];
+  const row = [INF, INF, INF, INF]; row[a] = 0;
+  if (mun[sr][sc] !== '.') return { row, trace: [] };
+  const seen = new Set([sr * n + sc]); let front = [[sr, sc]]; const trace = [{ front: front.slice(), seen: new Set(seen), found: [] }];
+  for (let d = 1; front.length; d++) {
+    const nxt = [], found = [];
+    for (const [r, c] of front) for (const [rr, cc] of [[r - 1, c], [r + 1, c], [r, c - 1], [r, c + 1]])
+      if (rr >= 0 && rr < n && cc >= 0 && cc < n && mun[rr][cc] === '.' && !seen.has(rr * n + cc)) { seen.add(rr * n + cc); nxt.push([rr, cc]); }
+    if (!nxt.length) break;
+    for (let b = 0; b < 4; b++) if (b !== a && row[b] === INF && nxt.some(([r, c]) => r === cells[b][0] && c === cells[b][1])) { row[b] = d; found.push(b); }
+    front = nxt; trace.push({ front: front.slice(), seen: new Set(seen), found });
+    if (row.filter(v => v < INF).length === 4) break;
+  }
+  return { row, trace };
+}
+const roomTable = mun => [0, 1, 2, 3].map(a => roomBFS(mun, a).row);
+
+// gm[a]: the doors a is connected to (itself included), 0 if none
+const groupsOf = D => [0, 1, 2, 3].map(a => { const m = [0, 1, 2, 3].reduce((s, b) => s | (D[a][b] < INF ? 1 << b : 0), 0); return popc(m) >= 2 ? m : 0; });
+const popc = m => m.toString(2).split('1').length - 1;
+
+// Peeling: A[r][c] = alive doors of the cell (4 bits).  Jacobi rounds; records each.
+function peel(rec, gmOf, n) {
+  let A = rec.map(row => [...row].map(ch => gmOf[ch].reduce((s, g, a) => s | (g ? 1 << a : 0), 0)));
+  const rounds = [A];
+  for (;;) {
+    const X = A.map((row, r) => row.map((m, c) => {
+      let x = 0;
+      for (let a = 0; a < 4; a++) if (m >> a & 1) {
+        const [rr, cc] = [[r - 1, c], [r + 1, c], [r, c - 1], [r, c + 1]][a];
+        const facing = rr < 0 || rr >= n || cc < 0 || cc >= n ? true : (A[rr][cc] >> OPP[a] & 1) === 1;
+        if (facing) x |= 1 << a;
+      }
+      return x;
+    }));
+    const N = A.map((row, r) => row.map((m, c) => {
+      let keep = 0; const gm = gmOf[rec[r][c]];
+      for (let a = 0; a < 4; a++) if (m >> a & 1 && popc(gm[a] & X[r][c]) >= 2) keep |= 1 << a;
+      return keep;
+    }));
+    const changed = N.some((row, r) => row.some((m, c) => m !== A[r][c]));
+    A = N; if (!changed) break; rounds.push(A);
+  }
+  return { rounds, A };
+}
+
+// Junction ids as in the assembly.
+const jn = (n, r, c, a) => [r * n + c, (r + 1) * n + c, n * (n + 1) + r * (n + 1) + c, n * (n + 1) + r * (n + 1) + c + 1][a];
+const terminals = n => { const h = n >> 1; return [h, n * n + h, n * (n + 1) + h * (n + 1), n * (n + 1) + h * (n + 1) + n]; };
+
+// Routes between the middle doors of one room type's block, from the peeled grid.
+// A breadth-first search over the alive junctions; each hop crosses one cell from the
+// door it entered to another door of the same group.  Returns {pairIndex: {cells, k}}.
+function routes(rec, gmOf, A, n) {
+  const term = terminals(n), out = {};
+  const cellsOf = {};   // junction -> [[r, c, a]]
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) for (let a = 0; a < 4; a++) (cellsOf[jn(n, r, c, a)] ||= []).push([r, c, a]);
+  for (let i = 0; i < 4; i++) {
+    const src = term[i], [[sr, sc, sa]] = cellsOf[src];
+    if (!(A[sr][sc] >> sa & 1)) continue;
+    const par = new Map([[src, null]]), q = [src];
+    while (q.length) {
+      const x = q.shift();
+      for (const [r, c, a] of cellsOf[x]) {
+        const m = gmOf[rec[r][c]][a] & A[r][c];
+        for (let b = 0; b < 4; b++) if (b !== a && (m >> b & 1)) {
+          const y = jn(n, r, c, b);
+          if (!par.has(y)) { par.set(y, { from: x, r, c, a, b }); q.push(y); }
+        }
+      }
+    }
+    for (let u = i + 1; u < 4; u++) if (par.has(term[u])) {
+      const cells = []; let y = term[u];
+      while (par.get(y)) { const e = par.get(y); cells.unshift({ r: e.r, c: e.c, Y: rec[e.r][e.c], a: e.a, b: e.b }); y = e.from; }
+      out[PAIRS.findIndex(([p, q]) => p === i && q === u)] = { cells, k: cells.length - 1 };
+    }
+  }
+  return out;
+}
+
+const pattern = D => D.map(row => row.map(v => v < INF ? 1 : 0).join('')).join('');
+
+// The whole pipeline; returns one record per level (0 = the rooms).
+function pipeline(text, levels) {
+  const { names, rooms, n } = parseSchematic(text);
+  let D = Object.fromEntries(names.map(nm => [nm, roomTable(rooms[nm].mun)]));
+  const recs = [{ level: 0, D, rebuilt: false }];
+  let topo = null, pats = null;
+  const build = () => {
+    const gmOf = Object.fromEntries(names.map(nm => [nm, groupsOf(D[nm])]));
+    topo = Object.fromEntries(names.map(nm => { const p = peel(rooms[nm].rec, gmOf, n); return [nm, { peel: p, routes: routes(rooms[nm].rec, gmOf, p.A, n), gmOf }]; }));
+    pats = Object.fromEntries(names.map(nm => [nm, pattern(D[nm])]));
+  };
+  build();
+  for (let k = 1; k <= levels; k++) {
+    const N = {};
+    for (const nm of names) {
+      const M = [0, 1, 2, 3].map(a => [0, 1, 2, 3].map(b => a === b ? 0 : INF));
+      for (const [p, rt] of Object.entries(topo[nm].routes)) {
+        const [a, b] = PAIRS[p];
+        M[a][b] = M[b][a] = rt.cells.reduce((s, e) => s + D[e.Y][e.a][e.b], 0) + rt.k;
+      }
+      N[nm] = M;
+    }
+    D = N;
+    const rebuilt = names.some(nm => pattern(D[nm]) !== pats[nm]);
+    recs.push({ level: k, D, rebuilt, topo });
+    if (rebuilt && k < levels) build();
+  }
+  return { names, rooms, n, recs, topo };
+}
+
+
+const P = pipeline(EX, 9);
+const { names, rooms, n } = P;
+console.assert(P.recs[1].D.T[L][R] === 40 && P.recs[2].D.T[L][R] === 222 && P.recs[9].D.T[L][R] === 19472200, 'example');
+const fmt = v => v === INF ? '·' : String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+const esc = s => s.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const pairName = p => DOOR[PAIRS[p][0]] + '–' + DOOR[PAIRS[p][1]];
+const doorWord = ['top', 'bottom', 'left', 'right'];
+
+// ---------------------------------------------------------------- anim 1: one room, bit-parallel
+(function () {
+  const CODE = [
+    "# one step: neighbours of the frontier (ymm0-2), new cells only",
+    "        vpslld  ymm12, ymm0, 1          # the cell to the right",
+    "        vpsrld  ymm15, ymm0, 1          # and to the left",
+    "        vpor    ymm12, ymm12, ymm15",
+    "        vpermd  ymm8, ymm6, ymm0        # row r <- row r-1",
+    "        vpand   ymm11, ymm8, [not_lane0] # nothing above row 0",
+    "        vpor    ymm12, ymm12, ymm11",
+    "        vpermd  ymm8, ymm7, ymm0        # row r <- row r+1",
+    "        vpblendd ymm11, ymm8, ymm9, 0x80 # lane 7 from the next register",
+    "        vpor    ymm12, ymm12, ymm11",
+    "        vpand   ymm12, ymm12, [rsi]     # floor only",
+    "        vpandn  ymm12, ymm3, ymm12      # not yet visited",
+    "        vptest  ymm15, ymm15",
+    "        jz      .Lbfs_done              # nothing new: the rest is unreachable",
+    "        inc     ebp                     # one more step",
+    "        vpor    ymm3, ymm3, ymm12       # visited |= new",
+    "        vmovdqa ymm0, ymm12             # frontier = new",
+    "# a door among the new cells?  (rare)",
+    "        vpand   ymm15, ymm12, [rdi]     # the other three doors' bits",
+    "        vptest  ymm15, ymm15",
+    "        jz      .Lbfs_step",
+    "        mov     [rcx + rdx*8], rbp      # D[a][b] = steps",
+  ];
+  const mun = rooms.T.mun, cells = doorCells(n), src = L;
+  const { row, trace } = roomBFS(mun, src), table = roomTable(mun);
+  const X0 = 24, Y0 = 28, W = 28, G = 2, BX = 215, TX = 470;
+  const bits = set => [...Array(n)].map((_, r) => [...Array(n)].map((_, c) => set.has(r * n + c) ? '1' : '0').reverse().join(''));
+  function setup(ctx) {
+    ctx.text(ctx.p, X0, Y0 - 10, 'room T, from its left door', 'lbl b');
+    ctx.text(ctx.p, BX, Y0 - 10, 'frontier F', 'lbl b');
+    ctx.text(ctx.p, BX + 80, Y0 - 10, 'visited V', 'lbl b');
+    ctx.text(ctx.p, BX + 160, Y0 - 10, 'floor', 'lbl b');
+    ctx.text(ctx.p, TX, Y0 - 10, 'door table of T (steps)', 'lbl b');
+    ctx.state.grid = [];
+    for (let r = 0; r < n; r++) ctx.state.grid.push(ctx.cells(ctx.p, { x: X0, y: Y0 + r * (W + G), n, w: W, gap: G, h: W, vals: [...mun[r]].map(ch => ch === '#' ? '#' : ''), font: 10 }));
+    ctx.state.tab = [];
+    for (let a = 0; a < 4; a++) ctx.state.tab.push(ctx.cells(ctx.p, { x: TX + 30, y: Y0 + a * (W + G), n: 4, w: 44, gap: G, h: W, vals: ['', '', '', ''], font: 10, label: DOOR[a] }));
+    for (let b = 0; b < 4; b++) ctx.text(ctx.p, TX + 30 + b * 46 + 22, Y0 + 4 * (W + G) + 12, DOOR[b], 'lbl m', { 'text-anchor': 'middle', 'font-size': 10 });
+    const floor = new Set(); for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (mun[r][c] === '.') floor.add(r * n + c);
+    bits(floor).forEach((s, r) => ctx.text(ctx.p, BX + 160, Y0 + r * (W + G) + 19, s, 'lbl m', { 'font-size': 11 }));
+  }
+  function paint(ctx, k) {
+    const t = trace[k];
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+      const id = r * n + c, inF = t.front.some(([rr, cc]) => rr === r && cc === c);
+      ctx.state.grid[r].set(c, null, mun[r][c] === '#' ? 'dim' : inF ? 'hot' : t.seen.has(id) ? 'res' : '');
+    }
+    const F = new Set(t.front.map(([r, c]) => r * n + c));
+    bits(F).forEach((s, r) => ctx.text(ctx.g, BX, Y0 + r * (W + G) + 19, s, 'note hot', { 'font-size': 11 }));
+    bits(t.seen).forEach((s, r) => ctx.text(ctx.g, BX + 80, Y0 + r * (W + G) + 19, s, 'lbl m', { 'font-size': 11 }));
+    for (let b = 0; b < 4; b++) {
+      const found = row[b] < INF && row[b] <= k;
+      ctx.state.tab[src].set(b, b === src ? '0' : found ? String(row[b]) : '', b === src ? 'dim' : found ? (t.found.includes(b) ? 'hot' : 'res') : '');
+    }
+  }
+  const steps = [{ cap: `<b>The left door is the start.</b> Its cell is the frontier F and the visited set V; the room's floor is one dword of bits per row (shown reversed, column 0 on the right). The source door's row of the table is being filled.`, lines: [], draw(ctx) { paint(ctx, 0); } }];
+  for (let k = 1; k < trace.length; k++) {
+    const t = trace[k];
+    const what = t.found.length ? ` <b>${t.found.map(b => `the ${doorWord[b]} door`).join(' and ')} ${t.found.length > 1 ? 'enter' : 'enters'} the frontier: ${t.found.map(b => `D[L][${DOOR[b]}] = ${k}`).join(', ')}.</b>` : '';
+    steps.push({ cap: `<b>Step ${k}.</b> F is shifted left and right within each row and rotated up and down a lane, ANDed with the floor and with NOT V: ${t.front.length} new cell${t.front.length === 1 ? '' : 's'}. V grows by them; they become F.${what}${k === trace.length - 1 ? ' All three other doors are found, so the search stops.' : ''}`,
+      lines: t.found.length ? [18, 19, 20, 21] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], draw(ctx) { paint(ctx, k); } });
+  }
+  steps.push({ cap: `<b>Four searches per room give its table.</b> Room T connects every door to every other (left to right in 6 steps, around the wall in the middle). Room t connects only left–bottom and top–right, room 2 only left–top and right–bottom, and in room 9 the left and bottom doors are dead ends: only top–right connects. Those tables are level 0.`, lines: [],
+    draw(ctx) {
+      paint(ctx, trace.length - 1);
+      for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) ctx.state.tab[a].set(b, fmt(table[a][b]), a === b ? 'dim' : table[a][b] < INF ? 'res' : '');
+      ctx.text(ctx.g, TX + 30, Y0 + 5 * (W + G) + 14, 't: L–B, T–R  ·  2: L–T, R–B  ·  9: T–R only', 'note', { 'font-size': 10 });
+    } });
+  Anim('a1', { vb: '0 0 760 200', code: CODE, setup, steps, ms: 2200 });
+})();
+
+// ---------------------------------------------------------------- anim 2: T's diagram, peeled to its route
+(function () {
+  const CODE = [
+    "# one round of peeling, one register slice (8 rows); X_a: door a alive on an",
+    "# alive junction; Q_ab: both of a connected pair alive; keep_a: some pair",
+    "# inside a's group alive",
+    "        vpermd  ymm0, ymm6, [PL_AB + j*32]   # bottom doors of the row above",
+    "        vpor    ymm0, ymm0, [CP_ROW0]        # nothing above row 0: alive",
+    "        vpand   ymm8, ymm0, [PL_AT + j*32]   # X_T",
+    "        vmovdqa ymm0, [PL_AR + j*32]         # right doors of the column left",
+    "        vpslld  ymm0, ymm0, 1",
+    "        vpor    ymm0, ymm0, [CP_COL0 + j*32]",
+    "        vpand   ymm10, ymm0, [PL_AL + j*32]  # X_L",
+    "        vpand   ymm0, ymm8, ymm9",
+    "        vpand   ymm0, ymm0, [PL_TB + j*32]   # Q_TB",
+    "        vpand   ymm1, ymm8, ymm10",
+    "        vpand   ymm1, ymm1, [PL_TL + j*32]   # Q_TL",
+    "        # keep_T = Q_TB | Q_TL | Q_TR | P_TB & (Q_BL | Q_BR) | P_TL & Q_LR",
+    "        vpor    ymm12, ymm0, ymm1",
+    "        vpor    ymm12, ymm12, ymm2",
+    "        vpor    ymm13, ymm3, ymm4",
+    "        vpand   ymm13, ymm13, [PL_TB + j*32]",
+    "        vpor    ymm12, ymm12, ymm13",
+    "        vpand   ymm13, ymm5, [PL_TL + j*32]",
+    "        vpor    ymm12, ymm12, ymm13",
+    "        vmovdqa ymm13, [PL_AT + j*32]",
+    "        vpandn  ymm15, ymm12, ymm13          # removed this round",
+    "        vpor    ymm14, ymm14, ymm15",
+    "        vpand   ymm13, ymm13, ymm12",
+    "        vmovdqa [PL_AT + j*32], ymm13",
+    "        ...",
+    "        vptest  ymm14, ymm14",
+    "        jnz     .Lpeel                       # until a round removes nothing",
+    "",
+    "# the search over what survived: one door of a cell",
+    "        movzx   eax, byte ptr [GM + rax]     # the doors it is connected to",
+    "        and     al, [ALIVE + rcx]            # that survived the peeling",
+    "        btr     eax, esi",
+    "2:      tzcnt   esi, eax                     # exit door b",
+    "        movzx   ebp, word ptr [CELLJ + rbp*2] # junction y",
+    "        cmp     [VIS + rbp*2], bx",
+    "        jne     3f",
+    "        cmp     bp, [PAR + rdi*2]            # our parent",
+    "        je      4f",
+    "        cmp     [PC + rbp*2], cx             # or reached through this same cell",
+    "        je      4f",
+    "        mov     eax, 6                       # neither: a cycle",
+    "3:      mov     [PAR + rbp*2], di",
+    "        mov     [ERC + rbp*2], dx            # type*16 + in*4 + out",
+  ];
+  const topo0 = pipeline(EX, 0).topo.T, rounds = topo0.peel.rounds, gmOf = topo0.gmOf, rec = rooms.T.rec;
+  const route = topo0.routes[5];     // L–R
+  const D0 = P.recs[0].D;
+  const X0 = 30, Y0 = 26, W = 60, G = 4, S = W + G, PX = 390;
+  const doorXY = (r, c, a) => { const x = X0 + c * S, y = Y0 + r * S; return [[x + W / 2, y], [x + W / 2, y + W], [x, y + W / 2], [x + W, y + W / 2]][a]; };
+  function board(ctx, A, prev, highlight) {
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+      const x = X0 + c * S, y = Y0 + r * S, Y = rec[r][c], gm = gmOf[Y], onRoute = highlight && highlight.some(e => e.r === r && e.c === c);
+      ctx.g.appendChild(ctx.el('rect', { x, y, width: W, height: W, rx: 4, fill: onRoute ? 'rgba(79,209,197,.12)' : 'var(--bg3)', stroke: onRoute ? 'var(--acc2)' : 'var(--line)' }));
+      ctx.text(ctx.g, x + W / 2, y + W / 2 + 4, Y, onRoute ? 'lbl b' : 'lbl m', { 'text-anchor': 'middle', 'font-size': 12, fill: onRoute ? 'var(--acc2)' : 'var(--fg3)' });
+      for (let a = 0; a < 4; a++) for (let b = a + 1; b < 4; b++) if (gm[a] >> b & 1) {
+        const alive = (A[r][c] >> a & 1) && (A[r][c] >> b & 1);
+        const used = highlight && highlight.some(e => e.r === r && e.c === c && ((e.a === a && e.b === b) || (e.a === b && e.b === a)));
+        const [x1, y1] = doorXY(r, c, a), [x2, y2] = doorXY(r, c, b);
+        ctx.g.appendChild(ctx.el('path', { d: `M${x1} ${y1} Q${x + W / 2} ${y + W / 2} ${x2} ${y2}`, fill: 'none', stroke: used ? 'var(--acc)' : alive ? 'var(--acc2)' : 'var(--line)', 'stroke-width': used ? 2.5 : alive ? 1.4 : 1, 'stroke-dasharray': alive ? 'none' : '2 3' }));
+      }
+      for (let a = 0; a < 4; a++) if (gm[a]) {
+        const alive = A[r][c] >> a & 1, was = prev && (prev[r][c] >> a & 1), [dx, dy] = doorXY(r, c, a);
+        ctx.g.appendChild(ctx.el('circle', { cx: dx, cy: dy, r: alive ? 3.2 : 2.4, fill: alive ? 'var(--acc2)' : was ? 'var(--acc3)' : 'var(--bg2)', stroke: alive ? 'var(--acc2)' : was ? 'var(--acc3)' : 'var(--fg3)', 'stroke-width': 1 }));
+      }
+    }
+    const term = doorCells(n);
+    ctx.text(ctx.g, X0 - 6, Y0 + 2 * S + W / 2 + 4, 'L', 'lbl b', { 'text-anchor': 'end', 'font-size': 11 });
+    ctx.text(ctx.g, X0 + 5 * S + 2, Y0 + 2 * S + W / 2 + 4, 'R', 'lbl b', { 'font-size': 11 });
+    ctx.text(ctx.g, X0 + 2 * S + W / 2, Y0 - 8, 'T', 'lbl b', { 'text-anchor': 'middle', 'font-size': 11 });
+    ctx.text(ctx.g, X0 + 2 * S + W / 2, Y0 + 5 * S + 10, 'B', 'lbl b', { 'text-anchor': 'middle', 'font-size': 11 });
+  }
+  const count = A => A.flat().reduce((s, m) => s + popc(m), 0);
+  const side = (ctx, lines) => lines.forEach((l, i) => ctx.text(ctx.g, PX, Y0 + 14 + i * 17, l.text, l.cls || 'lbl', { 'font-size': l.size || 11 }));
+  const steps = [{ cap: `<b>Room T's recursive diagram as a maze.</b> Each cell is drawn as its room's door connections from the level-0 tables (teal: both doors alive). Every door of the outer wall counts as sitting on an alive junction, so a dead end there survives only if its room leads on. ${count(rounds[0])} door incidences start alive.`, lines: [],
+    draw(ctx) { board(ctx, rounds[0]); side(ctx, [{ text: 'the rule, per cell and group:', cls: 'lbl b' }, { text: 'a door stays alive while its group has' }, { text: 'two doors on alive junctions' }, { text: '(a junction is alive when the doors' }, { text: 'on both of its sides are)' }]); } }];
+  for (let k = 1; k < rounds.length; k++) {
+    const removed = count(rounds[k - 1]) - count(rounds[k]);
+    steps.push({ cap: `<b>Round ${k}: ${removed} door incidence${removed === 1 ? '' : 's'} removed</b> (red): groups with fewer than two doors on alive junctions. Room 9's cells lose their top–right pair as soon as either neighbour is dead; corridors of t and 2 die from their ends inward, one cell per round. In the assembly a round is one pass over three register slices of ten bitmaps.`,
+      lines: [...Array(26)].map((_, i) => i + 4), draw(ctx) { board(ctx, rounds[k], rounds[k - 1]); side(ctx, [{ text: `round ${k}`, cls: 'lbl b' }, { text: `${count(rounds[k])} alive` }]); } });
+  }
+  const last = rounds[rounds.length - 1];
+  steps.push({ cap: `<b>Stable after ${rounds.length - 1} rounds.</b> What is left is exactly the path from the left middle door to the right middle door. The top and bottom middle doors are dead, as is every other door on the outer wall: this block has two live doors, and from the next level up room T is a two-door room. Had a door elsewhere on the wall survived, the four-door model would not hold and the solve would stop with error 5.`,
+    lines: [29, 30], draw(ctx) { board(ctx, last); side(ctx, [{ text: 'survivors: the L–R path', cls: 'lbl b' }, { text: `${count(last)} alive incidences, ${route.cells.length} cells` }, { text: 'T and B middle doors: dead' }, { text: 'other outer-wall doors: dead ✓' }]); } });
+  const terms = route.cells.map(e => `${e.Y}[${DOOR[e.a]}${DOOR[e.b]}] = ${D0[e.Y][e.a][e.b]}`);
+  const total = route.cells.reduce((s, e) => s + D0[e.Y][e.a][e.b], 0);
+  steps.push({ cap: `<b>The route.</b> A breadth-first search from the left door over the surviving junctions reaches the right door through ${route.cells.length} cells, recording for each the room and the doors in and out. Level 1's left–right distance for T is the sum of those level-0 entries plus ${route.k} junction steps: ${total} + ${route.k} = <b>${total + route.k}</b>, the example's answer for the 25 × 25 map. The same list is reused at every level with the next level's tables.`,
+    lines: [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45], draw(ctx) { board(ctx, last, null, route.cells); side(ctx, [{ text: 'crossings, left to right:', cls: 'lbl b' }, ...terms.map(t => ({ text: t, cls: 'lbl m', size: 10.5 })), { text: `+ ${route.k} junctions = ${total + route.k}`, cls: 'note hot' }]); } });
+  Anim('a2', { vb: '0 0 760 365', code: CODE, setup() {}, steps, ms: 2600 });
+})();
+
+// ---------------------------------------------------------------- anim 3: the levels
+(function () {
+  const CODE = [
+    "# one level, one room type, one door pair: the sum along its route",
+    "        mov     edx, [r8 + R_CNT]",
+    "        mov     rax, [r8 + R_CONST]     # crossings - 1, or INF for no route",
+    "        mov     r9d, [r8 + R_OFF]",
+    "        lea     r9, [r14 + RPOOL + r9*2]",
+    "1:      movzx   r11d, word ptr [r9]     # two sub-block crossings per iteration",
+    "        add     rax, [rsi + r11*8]",
+    "        movzx   r11d, word ptr [r9 + 2]",
+    "        add     r10, [rsi + r11*8]",
+    "        add     r9, 4",
+    "        dec     ebx",
+    "        jnz     1b",
+    "        add     rax, r10",
+    "        mov     [rdi + r11*8], rax      # D[a][b] and D[b][a]",
+    "",
+    "# after the level: did any room's connectivity change?",
+    "        vpcmpeqq ymm0, ymm7, [rdx]      # == INF, row by row",
+    "        vmovmskpd eax, ymm0",
+    "        not     eax",
+    "        and     eax, 0xFFFF             # the finite entries",
+    "        cmp     [r14 + PAT + rcx*2], ax",
+    "        je      2f",
+    "        mov     r8d, 1                  # rebuild the routes",
+  ];
+  const X0 = 50, W = 104, G = 4, YA = 30, YB = 128;
+  function table(ctx, y, D, label) {
+    const rows = {};
+    names.forEach((nm, i) => { rows[nm] = ctx.cells(ctx.g, { x: X0, y: y + i * 20, n: 6, w: W, gap: G, h: 18, vals: PAIRS.map(([a, b]) => fmt(D[nm][a][b])), font: 10, label: nm }); });
+    ctx.text(ctx.g, X0 - 36, y - 6, label, 'lbl b', { 'font-size': 10.5 });
+    return rows;
+  }
+  function setup(ctx) { PAIRS.forEach((p, i) => ctx.text(ctx.p, X0 + i * (W + G) + W / 2, YA - 6, pairName(i), 'lbl m', { 'text-anchor': 'middle', 'font-size': 10 })); }
+  const steps = [{ cap: `<b>Level 0: the rooms.</b> Each room type's six door pairs, from part 1. Infinity (·) is a pair the room does not connect. The routes for level 1 are built from this pattern: for T, the seven-cell path of the previous animation; for t and 2, five-cell corridors between two of their doors; for 9, nothing at all.`, lines: [],
+    draw(ctx) { const rows = table(ctx, YB, P.recs[0].D, 'level 0'); names.forEach(nm => rows[nm].cls('dim')); } }];
+  for (let k = 1; k <= 9; k++) {
+    const rec = P.recs[k], prevD = P.recs[k - 1].D, topo = rec.topo;
+    const route = topo.T.routes[5], sum = route.cells.reduce((s, e) => s + prevD[e.Y][e.a][e.b], 0);
+    const used = new Set(route.cells.map(e => `${e.Y}${Math.min(e.a, e.b)}${Math.max(e.a, e.b)}`));
+    const byPair = {}; route.cells.forEach(e => { const key = `${e.Y}[${DOOR[Math.min(e.a, e.b)]}${DOOR[Math.max(e.a, e.b)]}]`; byPair[key] = (byPair[key] || 0) + 1; });
+    const terms = Object.entries(byPair).map(([key, c]) => (c > 1 ? `${c}·` : '') + key).join(' + ');
+    let cap = `<b>Level ${k}${k === 1 ? ' (the recursive diagram)' : ` (${k - 1} expansion${k === 2 ? '' : 's'})`}.</b> T's left–right entry is its route summed over level ${k - 1}: ${terms} + ${route.k} = ${fmt(sum)} + ${route.k} = <b>${fmt(sum + route.k)}</b>${k === 9 ? ', the answer' : ''}.`;
+    if (rec.rebuilt) cap += ` <b>T's pattern changed</b>: its diagram connects only L–R, where the room connected everything, so the routes are rebuilt from the new pattern before level ${k + 1} (t and 2 keep their corridors, which cross no T).`;
+    else if (k === 2) cap += ' The pattern is the same as at level 1, so the routes stay; from here on each level is 2150 adds on the puzzle input, 27 here.';
+    if (k === 9) cap += ' For the puzzle input the same nine levels over 36 room types give 809 333 875 420 282.';
+    steps.push({ cap, lines: rec.rebuilt ? [16, 17, 18, 19, 20, 21, 22] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+      draw(ctx) {
+        const up = table(ctx, YA + 14, prevD, `level ${k - 1}`);
+        names.forEach(nm => PAIRS.forEach(([a, b], i) => up[nm].set(i, null, used.has(`${nm}${a}${b}`) ? 'hot' : 'dim')));
+        const dn = table(ctx, YB + 14, rec.D, `level ${k}`);
+        dn.T.set(5, null, 'res');
+        ctx.g.appendChild(ctx.el('path', { class: 'arrow hot', d: `M${X0 + 5 * (W + G) + W / 2} ${YA + 14 + 4 * 20 + 2} L${X0 + 5 * (W + G) + W / 2} ${YB + 14 - 4}` }));
+      } });
+  }
+  Anim('a3', { vb: '0 0 760 230', code: CODE, setup, steps, ms: 3000 });
+})();
+</script>
+</body>
+</html>
