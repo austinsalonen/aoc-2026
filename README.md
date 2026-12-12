@@ -91,28 +91,64 @@ against the manifest). `load` (reading the file) is excluded from the solve time
 
 ```
 pinned to cpu 1
-day 01  solve (both parts): cold      1.2 us   best of 201:      0.6 us
-day 01  load (file + alloc, not counted): 7.5 us
+day 01  solve (both parts): cold      1.0 us   best of 201:      0.7 us
+day 01  load (file + alloc, not counted): 8.8 us
 day 02  solve (both parts): cold      0.1 us   best of 201:      0.0 us
-day 02  load (file + alloc, not counted): 4.2 us
-day 03  solve (both parts): cold     77.1 us   best of 201:     46.5 us
-day 03  load (file + alloc, not counted): 206.3 us
+day 02  load (file + alloc, not counted): 4.7 us
+day 03  solve (both parts): cold     96.1 us   best of 201:     57.5 us
+day 03  load (file + alloc, not counted): 235.7 us
+day 04  solve (both parts): cold     19.9 us   best of 201:     12.2 us
+day 04  load (file + alloc, not counted): 18.2 us
+day 05  solve (both parts): cold     63.5 us   best of 201:     35.2 us
+day 05  load (file + alloc, not counted): 6.3 us
+day 06  solve (both parts): cold     18.4 us   best of 201:     16.6 us
+day 06  load (file + alloc, not counted): 280.8 us
+day 07  solve (both parts): cold     99.0 us   best of 201:     49.4 us
+day 07  load (file + alloc, not counted): 474.2 us
+day 08  solve (both parts): cold      0.8 us   best of 201:      0.2 us
+day 08  load (file + alloc, not counted): 6.8 us
+day 09  solve (both parts): cold    120.6 us   best of 201:     59.3 us
+day 09  load (file + alloc, not counted): 423.9 us
+day 10  solve (both parts): cold    867.7 us   best of 201:    455.2 us
+day 10  load (file + alloc, not counted): 47.5 us
+day 11  solve (both parts): cold     24.4 us   best of 201:      8.2 us
+day 11  load (file + alloc, not counted): 951.9 us
+day 12  solve (both parts): cold    107.3 us   best of 201:     55.1 us
+day 12  load (file + alloc, not counted): 78.2 us
 
-3 day(s): cold total 78.3 us, best total 47.1 us -> sub-millisecond: YES
+12 day(s): cold total 1418.8 us, best total 749.9 us -> sub-millisecond: YES
 ```
 
 `make run-py` (Python 3.14, `./harness.py`):
 
 ```
 pinned to cpu 1
-day 01  solve (both parts): cold      414.5 us   best of 6:      167.2 us
-day 01  load (file I/O, not counted): 12.5 us
-day 02  solve (both parts): cold      154.9 us   best of 6:      135.2 us
-day 02  load (file I/O, not counted): 12.2 us
-day 03  solve (both parts): cold  3984720.4 us   best of 6:  3984720.4 us
-day 03  load (file I/O, not counted): 22.9 us
+day 01  solve (both parts): cold     1584.5 us   best of 6:      553.6 us
+day 01  load (file I/O, not counted): 59.4 us
+day 02  solve (both parts): cold      545.3 us   best of 6:      462.4 us
+day 02  load (file I/O, not counted): 43.7 us
+day 03  solve (both parts): cold  5264980.5 us   best of 6:  5030981.4 us
+day 03  load (file I/O, not counted): 99.5 us
+day 04  solve (both parts): cold     3324.4 us   best of 6:     2975.0 us
+day 04  load (file I/O, not counted): 400.9 us
+day 05  solve (both parts): cold    87186.5 us   best of 6:    83337.8 us
+day 05  load (file I/O, not counted): 41.1 us
+day 06  solve (both parts): cold    23042.6 us   best of 6:     6560.5 us
+day 06  load (file I/O, not counted): 26.0 us
+day 07  solve (both parts): cold   135891.8 us   best of 6:   126617.3 us
+day 07  load (file I/O, not counted): 26.8 us
+day 08  solve (both parts): cold       50.5 us   best of 6:       26.7 us
+day 08  load (file I/O, not counted): 19.7 us
+day 09  solve (both parts): cold   251410.3 us   best of 6:   251410.3 us
+day 09  load (file I/O, not counted): 30.7 us
+day 10  solve (both parts): cold  2603419.4 us   best of 6:  2516999.3 us
+day 10  load (file I/O, not counted): 22.4 us
+day 11  solve (both parts): cold   230523.5 us   best of 6:   228183.6 us
+day 11  load (file I/O, not counted): 18.7 us
+day 12  solve (both parts): cold   287803.3 us   best of 6:   287610.6 us
+day 12  load (file I/O, not counted): 29.0 us
 
-3 day(s): cold total 3985289.8 us, best total 3985022.8 us -> sub-millisecond: no
+12 day(s): cold total 8889762.6 us, best total 8535718.7 us -> sub-millisecond: no
 ```
 
 Build artifacts (`*.o`, `*.so`, `*.a`, binaries) are ignored; `make` recreates them.
