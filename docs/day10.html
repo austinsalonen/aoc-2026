@@ -12,62 +12,65 @@
   <nav><a href="index.html">Overview</a><a href="day01.html">Day 1</a><a href="day02.html">Day 2</a><a href="day03.html">Day 3</a><a href="day04.html">Day 4</a><a href="day05.html">Day 5</a><a href="day06.html">Day 6</a><a href="day07.html">Day 7</a><a href="day08.html">Day 8</a><a href="day09.html">Day 9</a><a class="cur" href="day10.html">Day 10</a><a href="day11.html">Day 11</a><a href="day12.html">Day 12</a></nav>
 </div></header>
 <main>
-<h1>Day 10: Factory Shelters <small>one instruction stream for every robot in a maze. A* over the joint state, steered by exact two-robot tables, with the big chambers collapsed onto their start-to-shelter paths. 836 µs.</small></h1>
+<h1>Day 10: Factory Shelters <small>one instruction stream for every robot in a maze. A* over the joint state, steered by exact two-robot tables, with the big chambers collapsed onto their start-to-shelter paths. 446 µs.</small></h1>
 <p><span class="pill a">day10.S</span><span class="pill t">AVX2</span><span class="pill t">BMI2</span><span class="pill t">no libc</span><span class="pill">1950 lines</span></p>
 
 <p class="lede">Mazes separated by blank lines. Each <code>@</code> robot sits in its own walled chamber with one <code>S</code> shelter. Part 1 is easy: per maze, the sum of the robots' shortest paths, multiplied over the mazes. Part 2 broadcasts <em>one</em> stream of instructions (right, left, down, up) to every robot of a maze; a robot facing a wall stays put. How short can the stream be and still leave every robot on its shelter at the same moment? Multiply those over the mazes.
-The Python reference does a breadth-first search over the joint position of all robots, deduplicating identical chambers, and takes 2.5 s on the puzzle input. The joint space is the problem: the 12-robot maze has 106 million reachable joint states. The assembly searches the same space with A*, but a heuristic strong enough to visit 469 of those states instead of 106 million has to be computed first, and that is where most of the 836 µs goes.</p>
+The Python reference does a breadth-first search over the joint position of all robots, deduplicating identical chambers, and takes 2.5 s on the puzzle input. The joint space is the problem: the 12-robot maze has 106 million reachable joint states. The assembly searches the same space with A*, but a heuristic strong enough to visit 300 of those states instead of 106 million has to be computed first; the tables are a third of the 446 µs and the search, mostly one three-robot maze that no two-robot table can see through, is the rest.</p>
 
 <h2>1. Chambers, cells and the joint state</h2>
-<p>A flood fill from each robot numbers the cells of its chamber in breadth-first order and records, for every cell and letter, where the robot ends up: the neighbour, or the cell itself at a wall. That table is the whole maze as far as part 2 is concerned. A second pass from the shelter gives every cell its distance to it (part 1 is the distance of cell 0), plus a parent pointer and the letter toward the shelter, which section 3 needs. Chambers that are translations of each other with the start and shelter in the same places are merged: their robots always agree, so one of them stands for all.</p>
-<p>The joint state packs one cell index per distinct chamber, B bits each, into a qword; B is 5 for the 17- and 31-cell chambers and 11 for the 1151-cell ones. Applying a letter to every robot is one 8-byte load per chamber (the cell's four transitions are stored side by side), widened to four qword lanes with <code>vpmovzxwq</code>, shifted into place and ORed: the four successor states, one per letter, fall out of the same register.</p>
+<p>One flood fill per chamber, started at the shelter, numbers the cells in breadth-first order and records, for every cell and letter, where the robot ends up: the neighbour, or the cell itself at a wall. That table is the whole maze as far as part 2 is concerned. Because the BFS starts at the shelter, each cell's depth is its distance to it (part 1 is the robot's cell's depth), and the BFS parent is the parent toward the shelter, with the letter that goes there, which section 3 needs; the robot is simply the <code>@</code> met on the way. Chambers that are translations of each other with the start and shelter in the same place are deduplicated, so the 12-robot maze has one distinct chamber.</p>
+<p>The joint state packs one cell index per distinct chamber, B bits each, into a qword; B is 5 for the 17- and 31-cell chambers and 11 for the 1151-cell ones. Applying a letter to every robot is one 32-byte load per chamber: the cell's four transitions, already widened to qword lanes and shifted to the chamber's bit field once per maze, ORed into one register, so the four successor states, one per letter, fall out of three loads.</p>
 <div id="a1"></div>
 
 <h2>2. A heuristic is a table: exact two-robot distances</h2>
 <p>A* needs a lower bound on the moves still needed from a joint state. Each robot's own distance to its shelter is one, but it ignores the conflict that makes the puzzle hard: a letter that helps one robot pushes another away. The bound that captures it is the exact answer for a <em>pair</em> of robots, over every pair of cells, and the maximum over all pairs of the state's robots. For two 17-cell chambers that is a 17 × 17 table, built backwards from (shelter, shelter): layer k holds the states from which some letter reaches a layer k−1 state.</p>
 <p>In the assembly a table row is one 32-byte register (chambers of at most 32 cells), and a layer is a <em>sweep</em>: for every row a and letter d, the successor row is row trans<sub>A</sub>[a][d] of the table, and the successor <em>columns</em> are a permutation of that row given by trans<sub>B</sub>[·][d]. A <code>vpshufb</code> is a 16-entry byte permutation, so the row is gathered in two halves and blended; compare the gathered bytes with k, AND with "still unreached", and write k+1 where both hold. Four letters per row, one sweep per layer: a few thousand cycles per table. The sweep stops when the start pair is reached, and anything still unreached is treated as one layer further, which keeps the bound valid.</p>
-<p>With 12 chambers there are 66 pairs. Only the 24 whose paths have the longest <em>shortest common supersequence</em> (the two letter strings interleaved as tightly as possible, a lower bound on their joint cost) get tables: the search hardly notices, and the tables of that maze cost half as much.</p>
+<p>A layer only sweeps the rows that can change: a row gains states in layer k+1 only if one of its four successor rows gained some in layer k, so a 32-bit mask of changed rows is kept per layer and the rows whose successor set misses it are skipped; that is 40% of the row sweeps on the input. With 12 chambers there are 66 pairs. Only the 16 whose paths have the longest <em>shortest common supersequence</em> (the two letter strings interleaved as tightly as possible, a lower bound on their joint cost) get tables: the search hardly notices (300 pops instead of 293 with all of them), and the tables of that maze cost a quarter of what 66 would.</p>
 <div id="a2"></div>
 
 <h2>3. Big chambers: collapse onto the path</h2>
 <p>The last maze has two chambers of 1151 cells; a cell × cell table would have 1.3 million states and be mostly about places the robots never go. Every chamber in the input is a tree, so a robot's route to its shelter is unique: the start-to-shelter path, with side corridors hanging off it. Collapse the chamber onto that path: a cell becomes (the path position it hangs from, its distance to that position). A letter then moves a <em>position</em> forward (if it is the path's next letter), backward (the previous letter, reversed), or not at all, and "not at all" is allowed when the path cell is walled in that direction <em>or</em> has a side branch there, because a robot parked one step into the branch would stay. That makes the abstract moves a set rather than a single target, which is what keeps the table a lower bound; the cost of a state is the table value plus the smaller of the two robots' distances to the path.</p>
-<p>The table is over position × position: 305 × 425 for the big pair, 130 000 states instead of 1.3 million, and it is exactly the two-robot answer in the collapsed world: 537 at the start against the true 539, where the robots' own distances say 424. It is built by a layered backward BFS with no data-dependent branches: a byte per state says which of the 8 neighbour offsets lead to it under some letter; phase 1 turns every frontier state into 8 candidate indices with one <code>vpaddd</code> against a 256-entry table and stores them unconditionally; phase 2 walks the candidates, keeps those still unreached with a <code>cmov</code> and appends them to the next frontier at a position that only advances when the state was new.</p>
-<p>Two more cuts. The A* never asks about position pairs far from the diagonal (one robot nearly home while the other has barely left), so the BFS is confined to a band of half-width 2·max(n<sub>1</sub>,n<sub>2</sub>)/5 around it, 65% of the states. To keep the in-band values lower bounds, the ring of cells just outside the band is pre-seeded with the shortest common supersequence of the two remaining paths, from a bit-parallel LCS that costs seven word operations per row, and those seeds enter the BFS at their own layer. Out-of-band lookups return no bound. And a small pair (two 45-position paths) gets a row stride of 64 instead of 512, so its table lives in L1 during the search.</p>
+<p>The table is over position × position: 305 × 425 for the big pair, 130 000 states instead of 1.3 million, and it is exactly the two-robot answer in the collapsed world: 539 at the start, the true answer, where the robots' own distances say 424. In that world a letter moves a walker forward if it is the path's next letter, back if it undoes the previous one, and otherwise parks it (a wall, or a side corridor the robot would have to come back out of, which the heuristic charges separately as min of the two robots' distances to their attach points).</p>
+<p>The first version built this table by a layered backward BFS with branch-free candidate lists, confined to a band around the diagonal with supersequence seeds on its rim, and it was a third of the whole solve. What replaced it is an observation: <em>two walkers on the same path never swap order</em> under a common letter stream, because the letter that moves the front one back is never the letter that moves the rear one forward when they are adjacent. So the one ahead is home whenever the one behind is, the joint distance is monotone in each position, and an optimal stream never lowers p<sub>a</sub> + p<sub>b</sub>. That makes the table a dynamic program over the anti-diagonals k = p<sub>a</sub> + p<sub>b</sub>, from the goal corner down: every cell of diagonal k is 1 + the min of its three successors on diagonals k+1 and k+2 (A advances, B advances, both), each allowed or not by a comparison of two letters, and then the <em>sideways</em> moves inside the diagonal (A forward while B steps back, or the reverse) are a distance transform along the edges that exist. The vector loop does 16 cells of a diagonal at a time: three unaligned <code>u16</code> loads from the two rows above, four 16-byte letter loads, the letter tests as <code>vpcmpeqb</code>, saturating +1, mask, <code>vpminuw</code>; the sideways transform is four log-step shift-min passes in each direction inside the register (a run of edges longer than 8 is rare and branches), and runs that cross a 16-cell border are finished by a short scalar pass over the diagonal's edge bits. 8 056 chunks for the big pair, about 25 cycles each.</p>
 <div id="a3"></div>
 
 <h2>4. The search</h2>
-<p>A* with a bucket queue on f = g + h, last-in first-out within a bucket, and an open-addressing hash of the best g per state tagged with a generation number so it is never cleared between mazes. A pop reads a 16-byte node (state, next, g, hash slot), computes the four successors with the register trick of section 1, hashes them and prefetches their slots before anything else, then for each one: probe, “stored g or infinity” by <code>cmov</code> rather than a branch on whether the slot is live, skip if not better, otherwise evaluate h, push a node and lower the bucket cursor if f dropped. Because every component of h is consistent except the band fallback, f almost never drops and a state's first pop is final.</p>
-<p>What the heuristic buys: the five mazes need 209, 469, 380, 6 641 and 3 066 pops, against 106 million reachable joint states for a plain BFS on the second maze alone. The 6 641 is the three-robot maze of 127-cell chambers, where no pair bound can see the three-way conflict (h = 68 at the start, answer 80); it is the most expensive search even though the two-robot maze has far bigger chambers.</p>
+<p>A* with a bucket queue on f = g + h and an open-addressing hash of the best g per state, tagged with a generation number so it is never cleared between mazes. A bucket is split into 128 sub-buckets by h, each a LIFO list with a bit in a 128-bit occupancy mask, so among equal f the pop takes the node nearest the goal (two <code>tzcnt</code>), which cuts the expansions of the three-robot maze by 12%. A pop reads a 16-byte node (state, next, g, hash slot), computes the four successors with the register trick of section 1, hashes them and prefetches their slots, then for each one: probe (one branch, taken only on a collision), "stored g or infinity" by <code>cmov</code>, and if g + 1 improves on it, the heuristic (a straight-line routine chosen per maze: two or three collapsed chambers, or the small-chamber version that walks the pair tables) and a push. The pop itself is a chain of dependent loads, and the next pop usually wants a node the current expansion has just pushed, so with three or more chambers one node is taken from the bucket <em>before</em> the expansion and kept in reserve: its loads overlap the pushes and two expansions are in flight at once (−8% on the three-robot maze). With two chambers the pair table is exact and the search is a straight line, where a reserved node is only a wasted expansion, so it is not used there.</p>
+<p>What the heuristic buys: the five mazes need 198, 300, 234, 5 832 and 559 pops, against 106 million reachable joint states for a plain BFS on the second maze alone. The 5 832 is the three-robot maze of 127-cell chambers, where no pair bound can see the three-way conflict (h = 68 at the start, answer 80); it is two thirds of the whole solve even though the two-robot maze has far bigger chambers.</p>
 <div id="a4"></div>
 
 <h2>Where the time goes</h2>
-<p><code>rdtsc</code> tick points behind a <code>PROFILE</code> define, best of 6 rounds of 40 solves, pinned to the 4.8 GHz P-core, ticks converted at the 3.686 GHz TSC rate. The phases sum to about 880 µs; the harness's best of 3001 for the unprofiled solve is 836 µs.</p>
+<p><code>rdtsc</code> tick points behind a <code>PROFILE</code> define, best of 40 solves per maze, pinned to the 4.8 GHz P-core, ticks converted at the 3.686 GHz TSC rate. The phases sum to 463 µs; the harness's best of 3001 for the unprofiled solve is 446 µs.</p>
 <table class="t">
 <tr><th>Phase</th><th>What</th><th class="num">µs</th></tr>
-<tr><td>parse + flood</td><td>wall map by <code>vpcmpeqb</code>, 26 chamber floods, distances, parents and path data; the two 1151-cell chambers are two thirds of it</td><td class="num">72</td></tr>
-<tr><td>small tables</td><td>40 sweep tables of 32 × 32 bytes (6 + 24 + 10 pairs), 4 letters × rows × layers of <code>vpshufb</code> gathers</td><td class="num">68</td></tr>
-<tr><td>big tables</td><td>4 collapsed tables: move masks, band fill and LCS seeds 21 µs; phase 1 96 µs for 90 500 states; phase 2 186 µs for 282 000 candidates</td><td class="num">303</td></tr>
-<tr><td>A*</td><td>10 765 pops, 17 200 pushes, about 40 ns per pop; the three-robot maze alone is 280 µs of it</td><td class="num">435</td></tr>
+<tr><td>parse + flood</td><td>wall map by <code>vpcmpeqb</code>, 26 chamber floods from the shelters (cells, moves, distances, parents and path data in one BFS); the two 1151-cell chambers are two thirds of it</td><td class="num">59</td></tr>
+<tr><td>small tables</td><td>32 sweep tables of 32 × 32 bytes (6 + 16 + 10 pairs), 4 letters × changed rows × layers of <code>vpshufb</code> gathers</td><td class="num">40</td></tr>
+<tr><td>big tables</td><td>4 collapsed tables by the diagonal DP, 130 000 cells for the big pair: 8 056 chunks of 16 cells, about 25 cycles each</td><td class="num">76</td></tr>
+<tr><td>A*</td><td>7 123 pops, 11 072 pushes, about 30 ns per pop; the three-robot maze alone is 209 µs of it</td><td class="num">288</td></tr>
 </table>
-<p>The first working version took 1 300 µs. The path from there: pair selection by supersequence length (the 12-robot maze's tables 55 µs → 26 µs), the band with its seeds (big tables −16%), the branch-free slot test and early prefetch in A* (−10%), deriving the path data from the flood's own BFS instead of two more searches (flood plus prep 117 µs → 74 µs), and L1-resident strides for the small collapsed tables.</p>
+<p>The first working version took 1 300 µs and the first published one 836 µs. The path from 836 to 446: the diagonal DP in place of the banded BFS (the two-robot maze 400 µs → 130 µs, and its table went from a bound to exact), the lean A* loop with pre-shifted successor rows, per-maze heuristic routines and sub-buckets by h (the three-robot maze 270 µs → 210 µs), the reserved node (−8% on it), one flood per chamber instead of two BFSs, the changed-row skip in the small sweeps (−40% of their row sweeps) and 16 pairs instead of 24 for the 12-robot maze. Earlier: pair selection by supersequence length, the branch-free slot test and early prefetch in A*, and deriving the path data from the flood's own BFS.</p>
 
 <h2>What did not work</h2>
 <ul>
-<li><strong>Bidirectional BFS</strong> on the two-robot maze: 538 000 states at the best meeting depth, against 3 066 pops with the table.</li>
-<li><strong>The supersequence alone as the pair bound</strong>: 520 at the start instead of 537, and 49 000 pops instead of 3 066. Position matters: the collapsed table knows which letter is a wall for whom.</li>
-<li><strong>Value iteration instead of BFS</strong> for the big table: a descending sweep over the table is branch-free and vectorizes, but the first sweep overestimates and it takes 25 sweeps to converge, because a robot that retreats a step and comes back to let the other catch up is genuinely optimal.</li>
-<li><strong>Exact cell × cell tables for the 127-cell chambers</strong>: 5 226 pops instead of 6 641, not worth three 16 000-state tables. Triples would help the search but cost more than they save.</li>
-<li><strong>A gather-based phase 2</strong> (<code>vpgatherdd</code> of 8 candidates, compress with <code>vpermd</code>): 3× slower. A gather that reads lines just written by scalar stores waits for them.</li>
-<li><strong>Two-wide unrolling of both BFS phases, neighbour masks interleaved into the table cells, a half-size hash table</strong>: no change, no change, slower. The loops are bound by dependent loads, not by the front end.</li>
+<li><strong>Bidirectional BFS</strong> on the two-robot maze: 538 000 states at the best meeting depth, against 559 pops with the table.</li>
+<li><strong>The supersequence alone as the pair bound</strong>: 520 at the start instead of 539, and 49 000 pops instead of 559. Position matters: the collapsed table knows which letter is a wall for whom.</li>
+<li><strong>Value iteration instead of BFS</strong> for the big table, before the monotonicity argument: a descending sweep over the table is branch-free and vectorizes, but in row order the first sweep overestimates and it takes 25 sweeps to converge, because a robot that retreats a step and comes back to let the other catch up is genuinely optimal. Swept by anti-diagonals, with the sideways moves relaxed inside each, the same idea is exact in one pass; and it does not extend to three walkers, which can swap order.</li>
+<li><strong>Exact cell × cell tables for the 127-cell chambers</strong>: 5 226 pops instead of 6 641 at the time, not worth three 16 000-state tables. A full three-robot table over the collapsed positions (125 000 states) would cut the pops to about 180 but costs more than the search it saves, and a partial one around the goal helps only when it is nearly complete.</li>
+<li><strong>Making the search cheaper per pop by the usual means</strong>: a smaller hash table (slower: collisions), fewer data-dependent branches (fewer mispredicts, same time), register forms of <code>bts</code>/<code>btr</code>, batched pops, a 4-lane gathering A*. The pop is a chain of dependent loads; only overlapping two of them helped.</li>
+<li><strong><code>vpgatherdd</code> for the small-chamber heuristic</strong>: 16 pair lookups as two gathers is a third of the instructions and slower, because the gather's latency sits on the search's critical chain. A plain loop over the pairs through small per-pair tables won.</li>
+<li><strong>A reserved node for the two-robot maze</strong>: its heuristic is exact, so the search is a straight line and every reserved node is an expansion that would never have happened; pops doubled.</li>
+<li><strong>Fewer than 16 pair tables</strong> for the 12-robot maze: 12 pairs costs 80 more pops, 10 pairs 2 500 more.</li>
 </ul>
 
 <h2>Why it is fast</h2>
 <ul>
-<li><strong>Replace the search, then make its heuristic cheap.</strong> A pair table is a lower bound that already contains the puzzle's difficulty; computing 40 of them by vector sweeps is cheaper than one more order of magnitude of pops.</li>
-<li><strong>Abstract where the state space is big.</strong> Collapsing a 1151-cell tree onto its 305-cell path keeps the two-robot answer within 2 of exact at a tenth of the states, and the band takes a third of what is left.</li>
-<li><strong>Branch on nothing the data decides.</strong> Flood, distance BFS, both table builders and the A* slot test are <code>cmov</code>/<code>sete</code> chains; the only data-dependent branch in the hot path is "is this successor an improvement".</li>
-<li><strong>Reuse the first BFS.</strong> The shelter-distance pass already visits every cell in the right order; its parents give the path and, read once in that order, every cell's attach point. Two further searches went away.</li>
-<li><strong>Prefetch the thing you will certainly touch.</strong> The four successor slots are hashed and prefetched before the stale check and the goal test; the hash table is 1 MiB and would otherwise cost an L2 miss per probe.</li>
+<li><strong>Replace the search, then make its heuristic cheap.</strong> A pair table is a lower bound that already contains the puzzle's difficulty; computing 36 of them by vector sweeps and DPs is cheaper than one more order of magnitude of pops.</li>
+<li><strong>Prove an order, then sweep.</strong> The collapsed pair table was a BFS with a frontier, a queue and a band; once the two walkers were shown never to swap, it became a sweep over anti-diagonals in which every cell is computed once, from cells already final, 16 at a time.</li>
+<li><strong>Abstract where the state space is big.</strong> Collapsing a 1151-cell tree onto its 305-cell path keeps the two-robot answer exact at a tenth of the states.</li>
+<li><strong>Branch on nothing the data decides.</strong> Flood, both table builders and the A* slot test are <code>cmov</code>/<code>sete</code> chains; the data-dependent branches in the hot path are "is this successor an improvement" and a rare probe collision.</li>
+<li><strong>One BFS per chamber.</strong> Started at the shelter, the flood's depths are the distances, its parents the path, and its order lets every cell's attach point be read once; two further searches went away.</li>
+<li><strong>Prefetch the thing you will certainly touch, and overlap the chains.</strong> The four successor slots are hashed and prefetched before anything else; the hash table is 1 MiB and would otherwise cost an L2 miss per probe. A node taken in reserve before the pushes gives the core a second independent chain to work on.</li>
 </ul>
 
 <footer>Solutions written by Claude via Claude Code; benchmarked on an Intel Core Ultra X7 358H. <a href="https://github.com/austinsalonen/aoc-2026">Source on GitHub</a>.</footer>
@@ -103,25 +106,22 @@ const EX = [
 const DIRS = [[0, 1], [0, -1], [1, 0], [-1, 0]];          // R L D U as day10.py: opp(d) = d ^ 1
 const LET = ['R', 'L', 'D', 'U'];
 const INF = 1 << 30;
-// flood(maze, robot): the chamber as day10.S builds it: cells in BFS order, trans[c][d] (self if wall),
-// start, shelter, dist to shelter, parent toward the shelter and the letter toward it
+// flood(maze, shelter): the chamber as day10.S builds it: cells in BFS order from the shelter (cell 0),
+// trans[c][d] (self if wall), start = the robot's cell, dist = BFS depth, parent and letter toward the shelter
 function flood(g, r0, c0) {
-  const idx = new Map(), cells = [[r0, c0]]; idx.set(r0 * 256 + c0, 0);
+  const idx = new Map(), cells = [[r0, c0]], dist = [0], par = [0], pd = [0]; idx.set(r0 * 256 + c0, 0);
   for (let q = 0; q < cells.length; q++) {
     const [r, c] = cells[q];
-    for (const [dr, dc] of DIRS) { const nr = r + dr, nc = c + dc; if (g[nr][nc] !== '#' && !idx.has(nr * 256 + nc)) { idx.set(nr * 256 + nc, cells.length); cells.push([nr, nc]); } }
+    DIRS.forEach(([dr, dc], d) => { const nr = r + dr, nc = c + dc; if (g[nr][nc] !== '#' && !idx.has(nr * 256 + nc)) { idx.set(nr * 256 + nc, cells.length); cells.push([nr, nc]); dist.push(dist[q] + 1); par.push(q); pd.push(d ^ 1); } });
   }
   const n = cells.length, trans = cells.map(([r, c], i) => DIRS.map(([dr, dc]) => g[r + dr][c + dc] === '#' ? i : idx.get((r + dr) * 256 + c + dc)));
-  const shelter = cells.findIndex(([r, c]) => g[r][c] === 'S');
-  const dist = new Array(n).fill(INF), par = new Array(n).fill(-1), pd = new Array(n).fill(-1), order = [shelter];
-  dist[shelter] = 0; par[shelter] = shelter;
-  for (let q = 0; q < order.length; q++) { const s = order[q]; for (let d = 0; d < 4; d++) { const t = trans[s][d]; if (dist[t] === INF) { dist[t] = dist[s] + 1; par[t] = s; pd[t] = d ^ 1; order.push(t); } } }
+  const start = cells.findIndex(([r, c]) => g[r][c] === '@'), order = cells.map((_, i) => i);
   const edges = trans.reduce((a, row, i) => a + row.filter(t => t !== i).length, 0) / 2;
-  return { cells, trans, start: 0, shelter, dist, par, pd, order, n, tree: edges === n - 1 };
+  return { cells, trans, start, shelter: 0, dist, par, pd, order, n, tree: edges === n - 1 };
 }
 function chambers(g) {
   const out = [];
-  for (let r = 0; r < g.length; r++) for (let c = 0; c < g[r].length; c++) if (g[r][c] === '@') out.push(flood(g, r, c));
+  for (let r = 0; r < g.length; r++) for (let c = 0; c < g[r].length; c++) if (g[r][c] === 'S') out.push(flood(g, r, c));
   return out;
 }
 // exact pair table over cell x cell of chambers A, B: layered backward BFS from (shelter, shelter);
@@ -153,19 +153,30 @@ function collapse(C) {
   }
   return { path, sigma, pos, off, ab, n };
 }
-function mergedTable(X, Y) {                             // over position x position
-  const n2 = Y.n, D = new Array(X.n * n2).fill(INF), goal = (X.n - 1) * n2 + n2 - 1, layers = [[goal]];
-  D[goal] = 0;
-  const pa = [0, 1, 2, 3].map(d => X.ab.map(() => [])), pb = [0, 1, 2, 3].map(d => Y.ab.map(() => []));
-  X.ab.forEach((row, p) => row.forEach((s, d) => s.forEach(m => pa[d][m].push(p))));
-  Y.ab.forEach((row, p) => row.forEach((s, d) => s.forEach(m => pb[d][m].push(p))));
-  for (let k = 1; ; k++) {
-    const nxt = [];
-    for (const s of layers[k - 1]) { const a = (s / n2) | 0, b = s % n2; for (let d = 0; d < 4; d++) for (const a2 of pa[d][a]) for (const b2 of pb[d][b]) { const t = a2 * n2 + b2; if (D[t] === INF) { D[t] = k; nxt.push(t); } } }
-    if (!nxt.length) break;
-    layers.push(nxt);
+// the same table as day10.S computes it: a DP over the anti-diagonals k = pa + pb from the goal down
+// (up-moves from diagonals k+1 and k+2, then a distance transform along the sideways edges of the diagonal)
+function mergedDP(X, Y) {
+  const s = X.sigma, t = Y.sigma, LA = s.length, LB = t.length, n2 = Y.n, D = new Array(X.n * n2).fill(INF);
+  const at = (a, b) => (a <= LA && b <= LB) ? D[a * n2 + b] : INF, diags = [];
+  for (let k = LA + LB; k >= 0; k--) {
+    const a0 = Math.max(0, k - LB), a1 = Math.min(LA, k), row = [], edge = [];
+    for (let a = a0; a <= a1; a++) {
+      const b = k - a; let v = INF;
+      if (a === LA && b === LB) v = 0;
+      else {
+        const sa = a < LA ? s[a] : -1, tb = b < LB ? t[b] : -1;
+        if (sa >= 0 && sa === tb) v = Math.min(v, at(a + 1, b + 1) + 1);                                   // both advance
+        if (sa >= 0 && sa !== tb && !(b >= 1 && sa === (t[b - 1] ^ 1))) v = Math.min(v, at(a + 1, b) + 1);  // A alone, B parks
+        if (tb >= 0 && sa !== tb && !(a >= 1 && tb === (s[a - 1] ^ 1))) v = Math.min(v, at(a, b + 1) + 1);  // B alone, A parks
+      }
+      row.push(v); edge.push(a < a1 && s[a] === (t[k - a - 1] ^ 1));                                      // sideways: (a, b) <-> (a+1, b-1)
+    }
+    for (let i = 0; i + 1 < row.length; i++) if (edge[i]) row[i + 1] = Math.min(row[i + 1], row[i] + 1);
+    for (let i = row.length - 2; i >= 0; i--) if (edge[i]) row[i] = Math.min(row[i], row[i + 1] + 1);
+    row.forEach((v, i) => { D[(a0 + i) * n2 + k - a0 - i] = v; });
+    diags[k] = { a0, a1, edge };
   }
-  return { D, n2, layers };
+  return { D, n2, diags, LA, LB };
 }
 // A* over the joint state with h = max(own distances, pair tables).  Records every pop.
 function astar(ch, tables) {
@@ -176,7 +187,8 @@ function astar(ch, tables) {
   const pops = [], pushes = [{ g: 0, h: f, st: start }];
   for (;;) {
     const b = buckets.get(f); if (!b || !b.length) { f++; continue; }
-    const { g, st } = b.pop();
+    let bi = b.length - 1; for (let i = b.length - 1; i >= 0; i--) if (b[i].g > b[bi].g) bi = i;   // the deepest node of the bucket
+    const { g, st } = b.splice(bi, 1)[0];
     if (g > best.get(key(st))) continue;
     pops.push({ g, h: f - g, st: st.slice(), q: [...buckets].filter(([, b]) => b.length).map(([ff, b]) => [ff, b.length]).sort((a, b) => a[0] - b[0]) });
     if (key(st) === key(goal)) return { answer: g, pops, pushes, h0: pushes[0].h };
@@ -248,13 +260,12 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
     "# successors of state r12: lane d of ymm0 = state after letter d",
     "        vpxor   ymm0, ymm0, ymm0",
     "        xor     edx, edx              # shift of chamber i",
-    "5:      mov     rsi, [r15 + H_CP + rcx*8]",
-    "        shrx    rax, r12, rdx",
+    "        lea     rsi, [r15 + H_TRQ]    # its pre-shifted rows, 32 B per cell",
+    "5:      shrx    rax, r12, rdx",
     "        and     rax, r9               # cell of robot i",
-    "        vpmovzxwq ymm1, qword ptr [rsi + C_TRANS + rax*8]",
-    "        vmovd   xmm2, edx",
-    "        vpsllq  ymm1, ymm1, xmm2      # into its field",
-    "        vpor    ymm0, ymm0, ymm1",
+    "        shl     rax, 5",
+    "        vpor    ymm0, ymm0, [rsi + rax]",
+    "        add     rsi, 0x10000          # next chamber's rows",
     "        add     edx, r8d              # += B",
     "        inc     ecx",
     "        cmp     ecx, [r15 + H_NCH]",
@@ -268,10 +279,10 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
   const succ = d => start.map((c, i) => ch[i].trans[c][d]);
   const steps = [
     { cap: `<b>The first example maze.</b> Three robots, three chambers (tinted), three shelters (teal squares). The robots' own distances are ${ch.map(c => c.dist[c.start]).join(', ')}: part 1 for this maze is ${S0.part1}. Part 2 asks for one letter stream that parks all three at once.`, lines: [], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, X0, Y0, cs); } },
-    { cap: `<b>Flood fill numbers the cells</b> of chamber 0 in breadth-first order from the robot. For each cell and letter the table holds the cell the robot lands on, or the cell itself at a wall: cell 3's row is ${ch[0].trans[3].map((t, d) => LET[d] + '→' + t).join(', ')}. Four 16-bit entries side by side, 8 bytes per cell.`, lines: [6], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, X0, Y0, cs, { only: 0, labels: order, labelFill: 'var(--acc5)', labelSize: 11 }); lanes(ctx, ctx.g, 420, 60, ch[0].trans[3], 'trans[3]: R L D U', 'id'); } },
-    { cap: `<b>Distance to the shelter</b>, by a second BFS from the shelter: part 1 is the start's value, and the same pass leaves every cell's parent toward the shelter and the letter that goes there, which section 3 uses to collapse the chamber.`, lines: [], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, X0, Y0, cs, { only: 0, labels: dist, labelFill: 'var(--acc2)', labelSize: 11 }); } },
+    { cap: `<b>Flood fill numbers the cells</b> of chamber 0 in breadth-first order from the shelter (cell 0). For each cell and letter the table holds the cell the robot lands on, or the cell itself at a wall: cell 3's row is ${ch[0].trans[3].map((t, d) => LET[d] + '→' + t).join(', ')}. Four 16-bit entries side by side, 8 bytes per cell; for the search they are widened and pre-shifted into 32 bytes.`, lines: [7], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, X0, Y0, cs, { only: 0, labels: order, labelFill: 'var(--acc5)', labelSize: 11 }); lanes(ctx, ctx.g, 420, 60, ch[0].trans[3], 'trans[3]: R L D U', 'id'); } },
+    { cap: `<b>Distance to the shelter</b> is the BFS depth, since the flood started there: part 1 is the robot's cell's value, and the same pass leaves every cell's parent toward the shelter and the letter that goes there, which section 3 uses to collapse the chamber.`, lines: [], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, X0, Y0, cs, { only: 0, labels: dist, labelFill: 'var(--acc2)', labelSize: 11 }); } },
     { cap: `<b>The joint state is one qword</b>: 5 bits per chamber (17 cells need 5), robot 0 in bits 0-4, robot 1 in 5-9, robot 2 in 10-14. The start is cells (${start.join(', ')}) = ${pack(start)}; a 12-chamber maze uses 60 bits.`, lines: [4, 5], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, X0, Y0, cs); lanes(ctx, ctx.g, 60, 260, start, 'cells', 'id'); lanes(ctx, ctx.g, 60, 300, [bits(start[2], 5), bits(start[1], 5), bits(start[0], 5)], 'bits 14..0', 'msk'); ctx.text(ctx.g, 170, 318, `= ${pack(start)}`, 'lbl m b'); } },
-    { cap: `<b>One letter, all robots.</b> Per chamber one 8-byte load of the robot's table row, widened to four qword lanes, shifted to the chamber's field, ORed in: lane d holds the whole joint state after letter d. Here after R robots 1 and 2 moved and robot 0, facing a wall, stayed. Three loads and the four successors are ready.`, lines: [4, 5, 6, 7, 8, 9], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, X0, Y0, cs, { robots: succ(0).map((c, i) => ch[i].cells[c]), hot: start.map((c, i) => K(...ch[i].cells[c])) }); [0, 1, 2, 3].forEach(d => { lanes(ctx, ctx.g, 90, 240 + d * 26, succ(d), `after ${LET[d]}`, d === 0 ? 'res' : ''); ctx.text(ctx.g, 200, 256 + d * 26, `lane ${d} = ${pack(succ(d))}`, 'lbl m'); }); } },
+    { cap: `<b>One letter, all robots.</b> Per chamber one 32-byte load of the robot's pre-shifted table row (four qword lanes, one per letter, the cell already in the chamber's bit field), ORed in: lane d holds the whole joint state after letter d. Here after R robots 1 and 2 moved and robot 0, facing a wall, stayed. Three loads and the four successors are ready.`, lines: [4, 5, 6, 7, 8], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, X0, Y0, cs, { robots: succ(0).map((c, i) => ch[i].cells[c]), hot: start.map((c, i) => K(...ch[i].cells[c])) }); [0, 1, 2, 3].forEach(d => { lanes(ctx, ctx.g, 90, 240 + d * 26, succ(d), `after ${LET[d]}`, d === 0 ? 'res' : ''); ctx.text(ctx.g, 200, 256 + d * 26, `lane ${d} = ${pack(succ(d))}`, 'lbl m'); }); } },
   ];
   Anim('a1', { vb: '0 0 600 350', code: CODE, steps, ms: 3800 });
 })();
@@ -298,17 +309,19 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
     "        vpand   ymm6, ymm6, ymm5      # and still unreached",
     "        vpblendvb ymm4, ymm4, ymm2, ymm6   # write k+1",
     "        vmovdqu [rdi + r11], ymm4",
-    "        vpor    ymm3, ymm3, ymm6      # changed this layer",
+    "        vptest  ymm6, ymm6",
+    "        jz      .Lsw_rnext",
+    "        bts     edx, r8d              # row a changed this layer",
   ];
   const labA = new Map(A.cells.map(([r, k], i) => [K(r, k), i])), labB = new Map(B.cells.map(([r, k], i) => [K(r, k), i]));
   const both = new Map([...labA, ...labB]);
   const steps = [];
-  steps.push({ cap: `<b>Two 17-cell chambers of the second maze</b>, cells numbered. The table has a row per cell of chamber 0 and a column per cell of chamber 1; (shelter ${A.shelter}, shelter ${B.shelter}) is layer 0. Each robot's own distance is ${A.dist[0]}, so no single bound sees past 8 moves.`, lines: [], draw(ctx) { drawTable(ctx, ctx.g, T.D, na, nb, TX, TY, cs, { upto: 0, hot: T.layers[0], rowLabel: 'cell of robot 0', colLabel: 'cell of robot 1' }); drawMaze(ctx, ctx.g, grid, ch, MX, MY, mcs, { labels: both, labelSize: 8, labelDy: 3 }); } });
+  steps.push({ cap: `<b>Two 17-cell chambers of the second maze</b>, cells numbered. The table has a row per cell of chamber 0 and a column per cell of chamber 1; (shelter ${A.shelter}, shelter ${B.shelter}) is layer 0. Each robot's own distance is ${A.dist[A.start]}, so no single bound sees past 8 moves.`, lines: [], draw(ctx) { drawTable(ctx, ctx.g, T.D, na, nb, TX, TY, cs, { upto: 0, hot: T.layers[0], rowLabel: 'cell of robot 0', colLabel: 'cell of robot 1' }); drawMaze(ctx, ctx.g, grid, ch, MX, MY, mcs, { labels: both, labelSize: 8, labelDy: 3 }); } });
   for (let k = 1; k < T.layers.length; k++) {
     const cap = k === 1 ? `<b>Layer 1</b>: the ${T.layers[1].length} pairs from which one letter lands both robots on their shelters (or keeps one there against a wall). In the sweep, row a under letter d looks at row trans[a][d], with the columns permuted by chamber 1's moves, and asks "== 0".`
       : k < T.layers.length - 1 ? `<b>Layer ${k}</b>: ${T.layers[k].length} new pairs, ${T.layers.slice(0, k + 1).reduce((s, l) => s + l.length, 0)} of ${na * nb} so far. Four letters × 17 rows per layer, each a handful of vector instructions.`
-      : `<b>Layer ${k}</b>, the last: every pair is reached. The start pair (0, 0) has value <b>${T.D[0]}</b>, two more than either robot alone needs: the table knows that the first letters help one robot and push the other into a wall. In the assembly the sweep would already have stopped at the layer that reached the start.`;
-    steps.push({ cap, lines: k === 1 ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] : [13, 14, 15, 16], draw(ctx) { drawTable(ctx, ctx.g, T.D, na, nb, TX, TY, cs, { upto: k, hot: T.layers[k], mark: k === T.layers.length - 1 ? [0] : [], rowLabel: 'cell of robot 0', colLabel: 'cell of robot 1' }); drawMaze(ctx, ctx.g, grid, ch, MX, MY, mcs, { labels: both, labelSize: 8, labelDy: 3 }); } });
+      : `<b>Layer ${k}</b>, the last: every pair is reached. The start pair (${A.start}, ${B.start}) has value <b>${T.D[A.start * nb + B.start]}</b>, two more than either robot alone needs: the table knows that the first letters help one robot and push the other into a wall. In the assembly the sweep would already have stopped at the layer that reached the start, and from layer 2 on it skips the rows none of whose successor rows changed.`;
+    steps.push({ cap, lines: k === 1 ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] : [13, 14, 15, 16], draw(ctx) { drawTable(ctx, ctx.g, T.D, na, nb, TX, TY, cs, { upto: k, hot: T.layers[k], mark: k === T.layers.length - 1 ? [A.start * nb + B.start] : [], rowLabel: 'cell of robot 0', colLabel: 'cell of robot 1' }); drawMaze(ctx, ctx.g, grid, ch, MX, MY, mcs, { labels: both, labelSize: 8, labelDy: 3 }); } });
   }
   Anim('a2', { vb: '0 0 430 515', code: CODE, steps, ms: 1600 });
 })();
@@ -316,30 +329,30 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
 // ---------------------------------------------------------------- anim 3: collapsing a chamber onto its path
 (function () {
   const S2 = SOLVED[2], grid = EX[2], ch = S2.ch, C = ch[0], X = collapse(C), Y = collapse(ch[1]);
-  const T = mergedTable(X, Y), E = exactTable(C, ch[1]);
+  const T = mergedDP(X, Y), E = exactTable(C, ch[1]);
   const cs = 22, MX = 20, MY = 20;
   const CODE = [
-    "# phase 1: every frontier state s -> its 8 candidates",
-    "1:      mov     eax, [r9 + rsi*4]",
-    "        movzx   ebx, byte ptr [r15 + H_M8 + rax]   # offsets that lead to s",
-    "        vmovd   xmm0, eax",
-    "        vpbroadcastd ymm0, xmm0",
-    "        shl     ebx, 5",
-    "        vpaddd  ymm0, ymm0, [r13 + rbx]  # s + LUTOFF[mask]",
-    "        vmovdqu [r11 + rdx*4], ymm0",
-    "        shr     ebx, 5",
-    "        movzx   ebx, byte ptr [r15 + H_CNT8 + rbx]",
-    "        add     edx, ebx                 # popcount: how many are real",
-    "# phase 2: keep the unreached, no branch on the data",
-    "2:      mov     eax, [r11 + rsi*4]",
-    "        movzx   ebx, word ptr [rdi + rax*2]",
-    "        cmp     ebx, INF16",
-    "        sete    r12b                     # new?",
-    "        cmovz   ebx, ecx                 # value := layer",
-    "        mov     word ptr [rdi + rax*2], bx",
-    "        mov     [r10 + r8*4], eax        # written always ...",
-    "        movzx   r12d, r12b",
-    "        add     r8d, r12d                # ... kept only if new",
+    "# 16 cells of diagonal k, column a..a+15 (merged_table)",
+    "        vmovdqu ymm1, [r9 + rcx*2 + 2]     # (a+1, pb)   A alone",
+    "        vmovdqu ymm2, [r9 + rcx*2]         # (a, pb+1)   B alone",
+    "        vmovdqu ymm3, [r10 + rcx*2 + 2]    # (a+1, pb+1) both",
+    "        vmovdqu xmm4, [rbp + rcx + 1]      # s[a]",
+    "        vmovdqu xmm6, [r11 + rcx]          # t[pb]",
+    "        vmovdqu xmm7, [r11 + rcx + 1]      # t[pb-1]",
+    "        vpxor   xmm7, xmm7, xmm15          # opp(t[pb-1])",
+    "        vpcmpeqb xmm8, xmm4, xmm6          # both advance",
+    "        vpcmpeqb xmm9, xmm4, xmm7          # sideways edge a <-> a+1",
+    "        ...  the two park conditions, widened to words",
+    "        vpaddusw ymm1, ymm1, ymm13         # +1, saturating",
+    "        vpor    ymm1, ymm1, ymm11          # 0xFFFF where not allowed",
+    "        vpminuw ymm1, ymm1, ymm2",
+    "        vpminuw ymm1, ymm1, ymm3",
+    "# sideways: D[j] = min(D[j], D[j-s] + s) for s = 1, 2, 4, 8",
+    "        vperm2i128 ymm0, ymm1, ymm1, 0x08",
+    "        vpalignr ymm0, ymm1, ymm0, 16 - 2*s  # D[j-s]",
+    "        vpaddusw ymm0, ymm0, INC_s",
+    "        vpor    ymm0, ymm0, NOTCONN_s      # unless no edge run",
+    "        vpminuw ymm1, ymm1, ymm0",
   ];
   const pathKeys = X.path.map(c => K(...C.cells[c]));
   const posLab = new Map(X.path.map((c, p) => [K(...C.cells[c]), p]));
@@ -347,31 +360,33 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
   const offLab = new Map(C.cells.map(([r, k], i) => [K(r, k), X.off[i] ? `${X.pos[i]}+${X.off[i]}` : X.pos[i]]));
   const hasBranch = p => [0, 1, 2, 3].some(d => { const m = C.trans[X.path[p]][d]; return m !== X.path[p] && X.pos[m] === p; });
   let bp = 1; while (bp < X.n - 1 && !hasBranch(bp)) bp++;
-  const moves = p => [0, 1, 2, 3].map(d => `${LET[d]}: {${[...X.ab[p][d]].sort((a, b) => a - b).join(', ')}}`).join('   ');
+  const moves = p => LET.map((L, d) => `${L}: ${d === X.sigma[p] ? p + 1 : (p > 0 && d === (X.sigma[p - 1] ^ 1)) ? p - 1 : p}`).join('   ');
   const steps = [
-    { cap: `<b>Chamber 0 of the third maze</b>, 31 cells, a tree. The robot's route to the shelter is the unique path (amber), ${X.n} positions, letters <code>${X.sigma.map(d => LET[d]).join('')}</code>. The other ${C.n - X.n} cells hang off it in side corridors.`, lines: [], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, MX, MY, cs, { only: 0, hot: pathKeys, labels: sig, labelFill: 'var(--acc)', labelSize: 10 }); } },
-    { cap: `<b>Collapse</b>: every cell becomes (path position, distance to it). Position labels on the path, <code>p+k</code> for a cell k steps off position p. A robot at 2+3 is worth "position 2, plus 3 moves to get there", and that is what the pair table and the heuristic see of it.`, lines: [], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, MX, MY, cs, { only: 0, hot: pathKeys, labels: offLab, labelSize: 9 }); } },
-    { cap: `<b>Abstract moves</b> per letter from position ${bp} (cell with a side branch): forward on the path's letter, back on the previous letter reversed, and "stay" wherever the cell is walled <em>or</em> has a branch, because a robot parked in that branch would not move. A move is a set, so the table stays a lower bound. Position ${bp}: ${moves(bp)}.`, lines: [], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, MX, MY, cs, { only: 0, hot: [pathKeys[bp]], labels: posLab, labelSize: 9 }); ctx.text(ctx.g, 20, 240, `position ${bp}:  ${moves(bp)}`, 'lbl m b'); } },
+    { cap: `<b>Chamber 0 of the third maze</b>, 31 cells, a tree. The robot's route to the shelter is the unique path (amber), ${X.n} positions, letters <code>${X.sigma.map(d => LET[d]).join('')}</code>. The other ${C.n - X.n} cells hang off it in side corridors.`, lines: [], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, MX, MY, cs, { only: 0, hot: pathKeys, labels: sig, labelFill: 'var(--acc)', labelSize: 11 }); } },
+    { cap: `<b>Collapse</b>: every cell becomes (path position, distance to it). Position labels on the path, <code>p+k</code> for a cell k steps off position p. A robot at 2+3 is worth "position 2, plus 3 moves to get there", and that is what the pair table and the heuristic see of it.`, lines: [], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, MX, MY, cs, { only: 0, hot: pathKeys, labels: offLab, labelSize: 9, labelDy: 3 }); } },
+    { cap: `<b>Abstract moves</b> from position ${bp} (a cell with a side branch): the path's letter <code>${LET[X.sigma[bp]]}</code> goes forward, the previous letter reversed (<code>${LET[X.sigma[bp - 1] ^ 1]}</code>) goes back, and the other two park, whether they would hit a wall or enter the branch: the moves back out of a branch are charged separately. Position ${bp}: ${moves(bp)}. Parking where the real robot would wander keeps the table a lower bound.`, lines: [], draw(ctx) { drawMaze(ctx, ctx.g, grid, ch, MX, MY, cs, { only: 0, hot: [K(...C.cells[X.path[bp]])], labels: posLab, labelSize: 9, labelDy: 3 }); } },
   ];
-  const snaps = [6, 13, 20, T.layers.length - 1];
+  const kmax = T.LA + T.LB, snaps = [kmax - 3, kmax - 10, Math.round(kmax / 2), 0];
   for (const k of snaps) {
-    const last = k === T.layers.length - 1;
-    steps.push({ cap: last ? `<b>Layer ${k}, done.</b> The start pair (0, 0) gets <b>${T.D[0]}</b>; the exact cell × cell table says ${E.D[0]}, the maze's answer with all three robots is ${S2.res.answer}. On the input the collapsed table of the 1151-cell pair has 305 × 425 positions instead of 1.3 million cell pairs and reads 537 at the start, against a true 539.`
-      : `<b>Layer ${k}</b> of the backward BFS over position × position (rows: chamber 0's ${X.n} positions, columns: chamber 1's ${Y.n}). Phase 1 writes each frontier state's 8 candidate neighbours; phase 2 keeps the unreached ones. ${T.layers.slice(0, k + 1).reduce((s, l) => s + l.length, 0)} of ${X.n * Y.n} reached.`,
-      lines: last ? [] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20], draw(ctx) { drawTable(ctx, ctx.g, T.D, X.n, Y.n, 50, 40, 16, { upto: k, hot: T.layers[k], mark: last ? [0] : [], rowLabel: 'position of robot 0', colLabel: 'position of robot 1' }); } });
+    const last = k === 0, Dk = T.D.map((v, i) => (((i / T.n2) | 0) + i % T.n2) >= k ? v : INF), hot = [];
+    for (let a = T.diags[k].a0; a <= T.diags[k].a1; a++) hot.push(a * T.n2 + k - a);
+    const ne = T.diags[k].edge.filter(Boolean).length;
+    steps.push({ cap: last ? `<b>Diagonal 0, done.</b> The start pair (0, 0) gets <b>${T.D[0]}</b>; the exact cell × cell table says ${E.D[C.start * E.nb + ch[1].start]}, the maze's answer with all three robots is ${S2.res.answer}. On the input the collapsed table of the 1151-cell pair has 305 × 425 positions instead of 1.3 million cell pairs and reads 539 at the start, which is the answer: for two robots the collapsed table is exact.`
+      : `<b>Diagonal k = ${k}</b> (rows: chamber 0's ${X.n} positions, columns: chamber 1's ${Y.n}): every cell (a, k−a) is 1 + the min of its allowed successors on the two diagonals above, then the ${ne} sideways edge${ne === 1 ? '' : 's'} of this diagonal (one walker forward while the other steps back) relax it both ways. Diagonals are independent of everything below them, so each is one pass of 16-cell chunks.`,
+      lines: last ? [] : ne ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], draw(ctx) { drawTable(ctx, ctx.g, Dk, X.n, Y.n, 50, 40, 16, { hot, mark: last ? [0] : [], rowLabel: 'position of robot 0', colLabel: 'position of robot 1' }); } });
   }
-  steps.push({ cap: `<b>The band, on the input's big pair.</b> 305 × 425 positions; the search never strays far from the diagonal (both robots about equally far along), so the BFS is confined to a band of half-width 170 around it, 65% of the states. The ring just outside it (red) is pre-seeded with the shortest common supersequence of the two remaining paths, a lower bound from a bit-parallel LCS, and those seeds join the BFS at their own layer, so every in-band value is still a lower bound. Cells beyond the ring return no bound.`, lines: [], draw(ctx) {
-    const g = ctx.g, sx = 0.95, x0 = 60, y0 = 30, W = 425 * sx, H = 305 * sx, w = 170 * sx;
-    g.appendChild(ctx.el('rect', { x: x0, y: y0, width: W, height: H, fill: 'var(--bg)', stroke: 'var(--line)' }));
-    const band = `M${x0} ${y0} L${x0 + w} ${y0} L${x0 + W} ${y0 + H - w * H / W} L${x0 + W} ${y0 + H} L${x0 + W - w} ${y0 + H} L${x0} ${y0 + w * H / W} Z`;
-    g.appendChild(ctx.el('path', { d: band, fill: 'rgba(79,209,197,.14)', stroke: 'var(--acc2)', 'stroke-width': 1 }));
-    g.appendChild(ctx.el('path', { d: `M${x0 + w} ${y0} L${x0 + W} ${y0 + H - w * H / W}`, stroke: 'var(--acc3)', 'stroke-width': 3, 'stroke-dasharray': '3 3', fill: 'none', opacity: .8 }));
-    g.appendChild(ctx.el('path', { d: `M${x0} ${y0 + w * H / W} L${x0 + W - w} ${y0 + H}`, stroke: 'var(--acc3)', 'stroke-width': 3, 'stroke-dasharray': '3 3', fill: 'none', opacity: .8 }));
-    g.appendChild(ctx.el('circle', { cx: x0 + 3, cy: y0 + 3, r: 4, fill: 'var(--acc)' })); ctx.text(g, x0 + 10, y0 + 14, 'start (0, 0)', 'note hot');
-    g.appendChild(ctx.el('circle', { cx: x0 + W - 3, cy: y0 + H - 3, r: 4, fill: 'var(--acc2)' })); ctx.text(g, x0 + W - 10, y0 + H - 8, 'shelters (304, 424)', 'note', { 'text-anchor': 'end', fill: 'var(--acc2)' });
-    ctx.text(g, x0 + W / 2, y0 + H / 2 + 4, 'BFS: 84 000 states', 'lbl b', { 'text-anchor': 'middle' });
-    ctx.text(g, x0 + W - 60, y0 + 50, 'no bound', 'note', { 'text-anchor': 'middle' }); ctx.text(g, x0 + 60, y0 + H - 45, 'no bound', 'note', { 'text-anchor': 'middle' });
-    ctx.text(g, x0 + W + 12, y0 + 110, 'ring: seeds =', 'note', { fill: 'var(--acc3)' }); ctx.text(g, x0 + W + 12, y0 + 124, 'SCS of the two', 'note', { fill: 'var(--acc3)' }); ctx.text(g, x0 + W + 12, y0 + 138, 'remaining paths', 'note', { fill: 'var(--acc3)' });
+  steps.push({ cap: `<b>The input's big pair.</b> 305 × 425 positions, 729 diagonals swept from the shelters' corner to the start's, 16 cells per chunk, 8 056 chunks in all at about 25 cycles each: 206 000 cycles, 56 µs, where the banded BFS it replaced took 190 µs for a table that was only a bound. The sideways edges (23% of the cells) run in short chains, mostly of one or two; a run of eight or more, which needs the last shift step, occurs in 2% of the chunks.`, lines: [15, 16, 17, 18, 19, 20], draw(ctx) {
+    const g = ctx.g, sx = 0.95, x0 = 60, y0 = 30, W = 425 * sx, H = 305 * sx;
+    g.appendChild(ctx.el('rect', { x: x0, y: y0, width: W, height: H, fill: 'rgba(79,209,197,.10)', stroke: 'var(--line)' }));
+    for (let k = 1; k < 8; k++) { const dx = k / 8 * (W + H);                         // anti-diagonals pa + pb = const
+      const xa = Math.min(dx, W), ya = (dx - xa) * (H / W), yb = Math.min(dx * H / W, H), xb = (dx * H / W - yb) * (W / H);
+      g.appendChild(ctx.el('line', { x1: x0 + xa, y1: y0 + ya, x2: x0 + xb, y2: y0 + yb, stroke: 'var(--acc2)', 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: .7 })); }
+    g.appendChild(ctx.el('line', { x1: x0 + W * .62, y1: y0 + H * .55, x2: x0 + W * .62 - 36, y2: y0 + H * .55 + 36 * H / W, stroke: 'var(--acc)', 'stroke-width': 4, 'stroke-linecap': 'round' }));
+    ctx.text(g, x0 + W * .62 + 8, y0 + H * .55 + 4, 'one chunk: 16 cells of a diagonal', 'note hot');
+    g.appendChild(ctx.el('circle', { cx: x0 + 3, cy: y0 + 3, r: 4, fill: 'var(--acc)' })); ctx.text(g, x0 + 10, y0 + 14, 'start (0, 0): 539', 'note hot');
+    g.appendChild(ctx.el('circle', { cx: x0 + W - 3, cy: y0 + H - 3, r: 4, fill: 'var(--acc2)' })); ctx.text(g, x0 + W - 10, y0 + H - 8, 'shelters (304, 424): 0', 'note', { 'text-anchor': 'end', fill: 'var(--acc2)' });
+    ctx.text(g, x0 + W / 2, y0 + H / 2 - 30, 'sweep: 729 diagonals, k = 728 … 0', 'lbl b', { 'text-anchor': 'middle' });
+    ctx.text(g, x0 + W / 2, y0 + H / 2 - 12, 'every cell exact', 'note', { 'text-anchor': 'middle' });
     ctx.text(g, x0 + W / 2, y0 + H + 16, 'position of robot 1 (425)', 'note', { 'text-anchor': 'middle' });
     ctx.text(g, x0 - 8, y0 + H / 2, 'position of robot 0 (305)', 'note', { 'text-anchor': 'middle', transform: `rotate(-90 ${x0 - 8} ${y0 + H / 2})` });
   } });
@@ -382,21 +397,20 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
 (function () {
   const S0 = SOLVED[1], grid = EX[1], ch = S0.ch, R = S0.res, cs = 20, MX = 16, MY = 16;
   const CODE = [
-    "# pop: the first node of bucket f (r14)",
-    "        mov     eax, [r15 + H_HEAD + r14*4]",
-    "        cmp     eax, EMPTY",
-    "        jne     1f",
-    "        inc     r14d                  # next bucket",
-    "        jmp     .Las_pop",
-    "1:      shl     rax, 4",
-    "        lea     rsi, [r15 + H_ARENA + rax]",
-    "        mov     r12, [rsi + N_ST]     # state",
-    "        movzx   ebx, word ptr [rsi + N_G]",
-    "        ...  successors, hash, prefetch (section 1)",
+    "# pop: the deepest node of bucket f (r14): 128 sub-buckets by h",
+    "        mov     rcx, [r15 + H_FMASK + rax]     # occupied sub-buckets 0..63",
+    "        mov     rdx, [r15 + H_FMASK + rax + 8] # 64..127",
+    "        mov     rsi, rcx",
+    "        or      rsi, rdx",
+    "        jz      .Las_nextf            # bucket empty: f++",
+    "        tzcnt   rsi, rcx              # lowest h with a node",
+    "        tzcnt   rdi, rdx",
+    "        ...  head[f*128 + h] -> node: state, g, hash slot",
     "        cmp     r11d, ebx",
-    "        jb      .Las_pop              # stale node",
+    "        jb      .Las_after            # stale node",
     "        cmp     r12, [rbp + L_GOAL]",
     "        je      .Las_goal",
+    "        POPNODE .Las_expand           # one more node, kept in reserve",
     "# per successor t: stored g, or INF, with no branch on the slot",
     "        mov     edi, INF16",
     "        and     edx, 0xFFFF",
@@ -404,11 +418,9 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
     "        cmovne  edx, edi",
     "        cmp     ebx, edx",
     "        jae     .Las_next             # not an improvement",
-    "        call    heur",
-    "        add     eax, ebx              # f2",
-    "        ...  push the node, head[f2] = node",
-    "        cmp     eax, r14d",
-    "        cmovb   r14d, eax             # f fell: back up",
+    "        call    [r15 + H_HEURFN]",
+    "        lea     edi, [rax + rbx]      # f2",
+    "        ...  push: head[f2*128 + min(h, 127)] = node, set its mask bit",
   ];
   const steps = [];
   const f0 = R.pops[0].g + R.pops[0].h, fmax = Math.max(...R.pops.map(p => p.g + p.h));
@@ -416,10 +428,10 @@ function lanes(ctx, g, x, y, vals, label, cls) { const c = ctx.cells(g, { x, y, 
   for (let i = 0; i < R.pops.length; i++) {
     const p = R.pops[i], f = p.g + p.h, last = i === R.pops.length - 1, rose = f > seenF; seenF = Math.max(seenF, f);
     const cap = i === 0 ? `<b>Pop 1: the start</b>, g = 0, h = ${p.h}. The second example maze: four robots, each ${ch[0].dist[0]} moves from home alone, ${jointBfs(ch)} reachable joint states. The pair tables put the first bound at ${p.h}; the bucket queue on the right holds the open nodes by f = g + h.`
-      : last ? `<b>Pop ${i + 1}: all four on their shelters</b>, g = <b>${p.g}</b>, the maze's answer. ${R.pops.length} pops and ${R.pushes.length} pushes in all; the input's 12-robot maze takes 469 pops against 106 million joint states.`
+      : last ? `<b>Pop ${i + 1}: all four on their shelters</b>, g = <b>${p.g}</b>, the maze's answer. ${R.pops.length} pops and ${R.pushes.length} pushes in all; the input's 12-robot maze takes 300 pops against 106 million joint states.`
       : rose ? `<b>Pop ${i + 1}: bucket ${f0} is empty.</b> Every node with f = ${f0} has been expanded and none was the goal, so the bound was ${f - f0} short; the cursor moves to bucket ${f} and the search goes on from the best of those nodes. Robots at cells (${p.st.join(', ')}).`
-      : `<b>Pop ${i + 1}</b>: g = ${p.g}, h = ${p.h}, f = ${f}. Robots at cells (${p.st.join(', ')}); the successors that improve on their stored g are pushed into bucket g + 1 + h, last in first out.`;
-    steps.push({ cap, lines: i === 0 ? [1, 2, 3, 4, 5, 6, 7, 8, 9] : last ? [13, 14] : rose ? [2, 3, 4, 5] : [10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26], draw(ctx) {
+      : `<b>Pop ${i + 1}</b>: g = ${p.g}, h = ${p.h}, f = ${f}. Robots at cells (${p.st.join(', ')}); the successors that improve on their stored g are pushed into bucket g + 1 + h; the next pop takes the deepest node (largest g) of the lowest non-empty bucket.`;
+    steps.push({ cap, lines: i === 0 ? [1, 2, 3, 4, 5, 6, 7, 8] : last ? [11, 12] : rose ? [1, 2, 3, 4, 5] : [9, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23], draw(ctx) {
       drawMaze(ctx, ctx.g, grid, ch, MX, MY, cs, { robots: p.st.map((c, j) => ch[j].cells[c]) });
       const bx = 560, by = 30;
       ctx.text(ctx.g, bx, by - 10, 'open nodes by f', 'lbl b');
